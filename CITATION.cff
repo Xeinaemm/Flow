@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this repository, please cite it as below."
+authors:
+- family-names: "Czech"
+given-names: "Piotr"
+title: "Flow: standalone cosmology solver and computation engine"
+version: 0.2.0
+date-released: 2026-12-11
+url: "https://github.com/Xeinaemm/flow"
