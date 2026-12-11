@@ -1,0 +1,17 @@
+/obj/
+/bin/
+/.vs/
+/out/
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.parent.lock
+*.obj
+*.lib
+*.exp
+*.download
+/.tools/*.exe
+/.tools/*.gz

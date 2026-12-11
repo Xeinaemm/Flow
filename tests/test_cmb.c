@@ -1,0 +1,114 @@
+#include "test_cases.h"
+#include <camb/camb_source_window.h>
+#include <cmb/cmb.h>
+#include <flow_real.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum { scalar_case, tensor_case, nonlinear_case, sample_count = 4000 };
+static cmb_primordial_t table;
+static const cmb_options_t options = {
+    .cosmology = {REAL_C(67.4), REAL_C(.0224), REAL_C(.120), REAL_C(.054),
+		  REAL_C(.06), REAL_C(3.046), REAL_C(.245), REAL_C(2.7255), 1.,
+		  1},
+    .lmax = 4,
+    .nuisance = "{}",
+};
+
+static int print_windows(const cmb_options_t *options,
+			 const cmb_primordial_t *primordial)
+{
+  const camb_gaussian_window_t counts = {
+      .redshift = .5, .sigma = REAL_C(.15), .bias = 1.5};
+  const camb_gaussian_window_t lensing = {.redshift = 1., .sigma = REAL_C(.2)};
+  const camb_count_terms_t terms = {
+      .redshift_distortion = 1,
+      .magnification = 1,
+      .count_slope = REAL_C(.2),
+  };
+  cmb_options_t window_options = *options;
+  window_options.lmax = 4;
+  return cmb_print_windows(&window_options, primordial, NULL,
+			   &(camb_source_window_t){.gaussian = &counts},
+			   &(camb_source_window_t){.gaussian = &lensing},
+			   &terms, REAL_C(.001), REAL_C(.002), 5, -1., 0.);
+}
+
+static int print_preview(const cmb_options_t *options,
+			 const cmb_primordial_t *primordial, size_t index)
+{
+  const cmb_c_projection_t previews[] = {
+      {.k_min = REAL_C(.001),
+       .k_max = REAL_C(.002),
+       .k_count = 5,
+       .lens_lmax = 10,
+       .w0 = -1.},
+      {.k_min = REAL_C(.001),
+       .k_max = REAL_C(.002),
+       .k_count = 5,
+       .lens_lmax = 10,
+       .w0 = -1.,
+       .tensors = 1},
+      {.k_min = REAL_C(.001),
+       .k_max = REAL_C(.15),
+       .k_count = 5,
+       .lens_lmax = 10,
+       .w0 = -REAL_C(1.2),
+       .wa = REAL_C(.4),
+       .halofit = CAMB_HALOFIT_TAKAHASHI},
+  };
+  cmb_options_t preview = *options;
+  preview.lmax = 4;
+  preview.print_points = 1;
+  preview.c_projection = previews + index;
+  return cmb_print_c_scalar(&preview, primordial);
+}
+
+static int windows(void) { return print_windows(&options, &table); }
+
+static int preview_scalar(void)
+{
+  return print_preview(&options, &table, scalar_case);
+}
+
+static int preview_tensors(void)
+{
+  return print_preview(&options, &table, tensor_case);
+}
+
+static int preview_halofit(void)
+{
+  return print_preview(&options, &table, nonlinear_case);
+}
+
+int main(int argc, char **argv)
+{
+  const test_case_t cases[] = {
+      TEST_CASE(windows),
+      TEST_CASE(preview_scalar),
+      TEST_CASE(preview_tensors),
+      TEST_CASE(preview_halofit),
+  };
+  const real_t k_min = REAL_C(1.e-7), k_max = 100.,
+	       feature_scale = REAL_C(.003);
+  const real_t tensor_ratio = REAL_C(.01), suppression = REAL_C(.03);
+  const real_t pivot = accepted_constants.physical_pivot_mpc;
+  const real_t amplitude = accepted_constants.planck_baseline.scalar_amplitude;
+  const real_t tilt = accepted_constants.planck_baseline.scalar_index - 1.;
+  cmb_primordial_point_t *points = calloc(sample_count, sizeof *points);
+  if (!points)
+    return 1;
+  for (size_t i = 0; i < sample_count; ++i) {
+    real_t k = k_min * real_pow(k_max / k_min, (real_t)i / (sample_count - 1));
+    real_t scalar = amplitude * real_pow(k / pivot, tilt);
+    real_t tensor = tensor_ratio * scalar;
+    real_t scaled = k / feature_scale;
+    points[i] = (cmb_primordial_point_t){
+	k, scalar * (1. - suppression * real_exp(-scaled * scaled)), tensor,
+	scalar, tensor};
+  }
+  table = (cmb_primordial_t){sample_count, points};
+  int result = run_test_cases(argc, argv, cases, sizeof cases / sizeof *cases);
+  cmb_primordial_release(&table);
+  return result;
+}
