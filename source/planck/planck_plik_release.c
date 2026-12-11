@@ -1,0 +1,200 @@
+/* Assemble the baseline Planck PR3 Plik TTTEEE components.
+ * Parameter order follows the public PLC baseline release.
+ */
+#include <math.h>
+#include <planck/planck_plik.h>
+#include <stdlib.h>
+
+#define PLIK_NUISANCE(X)                                                       \
+  X(A_CIB_217, "A_cib_217")                                                    \
+  X(CIB_INDEX, "cib_index")                                                    \
+  X(XI_SZ_CIB, "xi_sz_cib")                                                    \
+  X(A_SZ, "A_sz")                                                              \
+  X(PS_A_100_100, "ps_A_100_100")                                              \
+  X(PS_A_143_143, "ps_A_143_143")                                              \
+  X(PS_A_143_217, "ps_A_143_217")                                              \
+  X(PS_A_217_217, "ps_A_217_217")                                              \
+  X(KSZ_NORM, "ksz_norm")                                                      \
+  X(GAL545_A_100, "gal545_A_100")                                              \
+  X(GAL545_A_143, "gal545_A_143")                                              \
+  X(GAL545_A_143_217, "gal545_A_143_217")                                      \
+  X(GAL545_A_217, "gal545_A_217")                                              \
+  X(GALF_EE_A_100, "galf_EE_A_100")                                            \
+  X(GALF_EE_A_100_143, "galf_EE_A_100_143")                                    \
+  X(GALF_EE_A_100_217, "galf_EE_A_100_217")                                    \
+  X(GALF_EE_A_143, "galf_EE_A_143")                                            \
+  X(GALF_EE_A_143_217, "galf_EE_A_143_217")                                    \
+  X(GALF_EE_A_217, "galf_EE_A_217")                                            \
+  X(GALF_EE_INDEX, "galf_EE_index")                                            \
+  X(GALF_TE_A_100, "galf_TE_A_100")                                            \
+  X(GALF_TE_A_100_143, "galf_TE_A_100_143")                                    \
+  X(GALF_TE_A_100_217, "galf_TE_A_100_217")                                    \
+  X(GALF_TE_A_143, "galf_TE_A_143")                                            \
+  X(GALF_TE_A_143_217, "galf_TE_A_143_217")                                    \
+  X(GALF_TE_A_217, "galf_TE_A_217")                                            \
+  X(GALF_TE_INDEX, "galf_TE_index")                                            \
+  X(A_CNOISE_E2E_100_100_EE, "A_cnoise_e2e_100_100_EE")                        \
+  X(A_CNOISE_E2E_143_143_EE, "A_cnoise_e2e_143_143_EE")                        \
+  X(A_CNOISE_E2E_217_217_EE, "A_cnoise_e2e_217_217_EE")                        \
+  X(A_SBPX_100_100_TT, "A_sbpx_100_100_TT")                                    \
+  X(A_SBPX_143_143_TT, "A_sbpx_143_143_TT")                                    \
+  X(A_SBPX_143_217_TT, "A_sbpx_143_217_TT")                                    \
+  X(A_SBPX_217_217_TT, "A_sbpx_217_217_TT")                                    \
+  X(A_SBPX_100_100_EE, "A_sbpx_100_100_EE")                                    \
+  X(A_SBPX_100_143_EE, "A_sbpx_100_143_EE")                                    \
+  X(A_SBPX_100_217_EE, "A_sbpx_100_217_EE")                                    \
+  X(A_SBPX_143_143_EE, "A_sbpx_143_143_EE")                                    \
+  X(A_SBPX_143_217_EE, "A_sbpx_143_217_EE")                                    \
+  X(A_SBPX_217_217_EE, "A_sbpx_217_217_EE")                                    \
+  X(CALIB_100T, "calib_100T")                                                  \
+  X(CALIB_217T, "calib_217T")                                                  \
+  X(CALIB_100P, "calib_100P")                                                  \
+  X(CALIB_143P, "calib_143P")                                                  \
+  X(CALIB_217P, "calib_217P")                                                  \
+  X(A_POL, "A_pol")                                                            \
+  X(A_PLANCK, "A_planck")
+
+#define PLIK_INDEX(key, name) key,
+enum { PLIK_NUISANCE(PLIK_INDEX) };
+#undef PLIK_INDEX
+
+#define PLIK_NAME(key, name) [key] = name,
+const char *const planck_plik_nuisance_names[PLANCK_PLIK_NUISANCE_COUNT] = {
+    PLIK_NUISANCE(PLIK_NAME)};
+#undef PLIK_NAME
+#undef PLIK_NUISANCE
+
+static int evaluate_plik(const planck_plik_t *data,
+			 const planck_plik_foregrounds_t *foregrounds,
+			 const cmb_point_t *spectra, size_t count,
+			 const double nuisance[PLANCK_PLIK_NUISANCE_COUNT],
+			 int temperature_only, double *log_likelihood)
+{
+  if (!data || !foregrounds || !spectra || !nuisance || !log_likelihood)
+    return 1;
+  for (size_t i = 0; i < PLANCK_PLIK_NUISANCE_COUNT; ++i)
+    if (!isfinite(nuisance[i]))
+      return 1;
+
+  enum { M = PLANCK_PLIK_MAPS };
+  const double sources[M][M] = {
+      [0][0] = nuisance[PS_A_100_100],
+      [1][1] = nuisance[PS_A_143_143],
+      [1][2] = nuisance[PS_A_143_217],
+      [2][2] = nuisance[PS_A_217_217],
+  };
+  const double dust_tt[M][M] = {
+      [0][0] = nuisance[GAL545_A_100],
+      [1][1] = nuisance[GAL545_A_143],
+      [1][2] = nuisance[GAL545_A_143_217],
+      [2][2] = nuisance[GAL545_A_217],
+  };
+  const double dust_ee[M][M] = {
+      [3][3] = nuisance[GALF_EE_A_100],
+      [3][4] = nuisance[GALF_EE_A_100_143],
+      [3][5] = nuisance[GALF_EE_A_100_217],
+      [4][4] = nuisance[GALF_EE_A_143],
+      [4][5] = nuisance[GALF_EE_A_143_217],
+      [5][5] = nuisance[GALF_EE_A_217],
+  };
+  const double dust_te[M][M] = {
+      [0][3] = nuisance[GALF_TE_A_100],
+      [0][4] = nuisance[GALF_TE_A_100_143],
+      [0][5] = nuisance[GALF_TE_A_100_217],
+      [1][3] = nuisance[GALF_TE_A_100_143],
+      [1][4] = nuisance[GALF_TE_A_143],
+      [1][5] = nuisance[GALF_TE_A_143_217],
+      [2][3] = nuisance[GALF_TE_A_100_217],
+      [2][4] = nuisance[GALF_TE_A_143_217],
+      [2][5] = nuisance[GALF_TE_A_217],
+  };
+  const double leakage[M][M] = {
+      {1., 1., 1., 1., 1., 1.}, {0., 1., 1., 1., 1., 1.},
+      {0., 0., 1., 1., 1., 1.}, {0., 0., 0., 1., 1., 1.},
+      {0., 0., 0., 0., 1., 1.}, {0., 0., 0., 0., 0., 1.},
+  };
+  const double noise[M][M] = {
+      [3][3] = nuisance[A_CNOISE_E2E_100_100_EE],
+      [4][4] = nuisance[A_CNOISE_E2E_143_143_EE],
+      [5][5] = nuisance[A_CNOISE_E2E_217_217_EE],
+  };
+  const double subpixel[M][M] = {
+      {nuisance[A_SBPX_100_100_TT], 1., 1., 1., 1., 1.},
+      {0., nuisance[A_SBPX_143_143_TT], nuisance[A_SBPX_143_217_TT], 1., 1.,
+       1.},
+      {0., 0., nuisance[A_SBPX_217_217_TT], 1., 1., 1.},
+      {0., 0., 0., nuisance[A_SBPX_100_100_EE], nuisance[A_SBPX_100_143_EE],
+       nuisance[A_SBPX_100_217_EE]},
+      {0., 0., 0., 0., nuisance[A_SBPX_143_143_EE],
+       nuisance[A_SBPX_143_217_EE]},
+      {0., 0., 0., 0., 0., nuisance[A_SBPX_217_217_EE]},
+  };
+  const double relative[] = {
+      nuisance[CALIB_100T], nuisance[CALIB_217T], nuisance[CALIB_100P],
+      nuisance[CALIB_143P], nuisance[CALIB_217P],
+  };
+  planck_plik_model_t *model = malloc(sizeof *model);
+
+  if (!model)
+    return 1;
+  int failed =
+      planck_plik_bin_cmb(data, spectra, count, model) ||
+      planck_plik_add_cib_sz(data, foregrounds->cib, foregrounds->thermal_sz,
+			     foregrounds->cib_sz, nuisance[A_CIB_217],
+			     nuisance[CIB_INDEX], nuisance[A_SZ],
+			     nuisance[XI_SZ_CIB], model) ||
+      planck_plik_add_power_law(data, sources, 3000., 0., model) ||
+      planck_plik_add_ksz(data, foregrounds->kinetic_sz, nuisance[KSZ_NORM],
+			  model) ||
+      planck_plik_add_template(data, foregrounds->dust_tt, dust_tt, NULL, 200,
+			       model) ||
+      (!temperature_only &&
+       (planck_plik_add_power_law(data, dust_ee, 500., nuisance[GALF_EE_INDEX],
+				  model) ||
+	planck_plik_add_power_law(data, dust_te, 500., nuisance[GALF_TE_INDEX],
+				  model))) ||
+      planck_plik_add_template(data, foregrounds->leakage, leakage, NULL, 0,
+			       model) ||
+      (!temperature_only &&
+       planck_plik_add_template(data, foregrounds->noise_ee, noise, NULL, 0,
+				model)) ||
+      planck_plik_add_template(data, foregrounds->subpixel, subpixel, NULL, 0,
+			       model) ||
+      planck_plik_calibrate(data, relative, nuisance[A_POL], nuisance[A_PLANCK],
+			    model) ||
+      planck_plik_score(data, model, log_likelihood);
+
+  free(model);
+  return failed;
+}
+
+int planck_plik_evaluate(const planck_plik_t *data,
+			 const planck_plik_foregrounds_t *foregrounds,
+			 const cmb_point_t *spectra, size_t count,
+			 const double nuisance[PLANCK_PLIK_NUISANCE_COUNT],
+			 double *log_likelihood)
+{
+  return evaluate_plik(data, foregrounds, spectra, count, nuisance, 0,
+		       log_likelihood);
+}
+
+int planck_plik_evaluate_tt(
+    const planck_plik_t *data, const planck_plik_foregrounds_t *foregrounds,
+    const cmb_point_t *spectra, size_t count,
+    const double nuisance[PLANCK_PLIK_TT_NUISANCE_COUNT],
+    double *log_likelihood)
+{
+  if (!nuisance)
+    return 1;
+  double values[PLANCK_PLIK_NUISANCE_COUNT] = {0};
+  for (int i = 0; i <= GAL545_A_217; ++i)
+    values[i] = nuisance[i];
+  for (int i = 0; i < 4; ++i)
+    values[A_SBPX_100_100_TT + i] = nuisance[13 + i];
+  values[CALIB_100T] = nuisance[17];
+  values[CALIB_217T] = nuisance[18];
+  values[A_POL] = 1.;
+  values[A_PLANCK] = nuisance[19];
+  return evaluate_plik(data, foregrounds, spectra, count, values, 1,
+		       log_likelihood);
+}

@@ -1,0 +1,5 @@
+if(NOT EXISTS "${WORKER}")
+    message(FATAL_ERROR "Worker binary not found")
+endif()
+file(SHA256 "${WORKER}" worker_sha)
+file(WRITE "${OUTPUT}" "const char parent_catalog[] = \"${CATALOG_SHA}\";\nconst char parent_worker_sha[] = \"${worker_sha}\";\nconst char parent_handshake[] = \"${SOURCE_SHA}\";\n")

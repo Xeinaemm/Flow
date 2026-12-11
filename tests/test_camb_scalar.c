@@ -1,0 +1,537 @@
+#include "test_cases.h"
+#include <camb/camb_scalar.h>
+#include <camb/camb_scalar_evolution.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int integrated_scalar(void)
+{
+  const cmb_cosmology_t cosmology = {67.4,  .0224, .12,	   .054, .06,
+				     3.046, .245,  2.7255, 1.};
+  const size_t count = 801;
+  const double k[] = {.001, .0015, .002};
+  const int ells[] = {10, 20};
+  const transfer_power_t powers[] = {
+      {2e-9, 0., 1e-9, 0.}, {2e-9, 0., 1e-9, 0.}, {2e-9, 0., 1e-9, 0.}};
+  angular_result_t spectra[2];
+  camb_lensing_power_t lensing[2];
+  cmb_point_t lensed_lqc[5], lensed_gr[5];
+  cmb_history_t history = {0};
+  camb_scalar_sample_t *coarse = calloc(count, sizeof *coarse);
+  camb_scalar_sample_t *fine = calloc(count, sizeof *fine);
+  scalar_temperature_terms_t *temperature = calloc(count, sizeof *temperature);
+  double *polter = calloc(count, sizeof *polter);
+  double *photon = calloc(count * CAMB_PHOTON_MULTIPOLE_COUNT, sizeof *photon);
+  double t_coarse, e_coarse, t_fine, e_fine;
+  int rc = 1;
+
+  if (!coarse || !fine || !temperature || !polter || !photon ||
+      cmb_history_build(&cosmology, count, &history) ||
+      camb_scalar_evolve(&cosmology, &history, .002, CAMB_ADIABATIC, 1.,
+			 coarse) ||
+      camb_scalar_evolve_photons(&cosmology, &history, .002, CAMB_ADIABATIC, .5,
+				 fine, CAMB_PHOTON_MULTIPOLE_COUNT, photon))
+    goto out_free;
+  const double *late_photon =
+      photon + (count - 1) * CAMB_PHOTON_MULTIPOLE_COUNT;
+  if (photon[3] != 0. || late_photon[3] == 0. || !isfinite(late_photon[16]))
+    goto out_free;
+  for (size_t ell = 0; ell < 3; ++ell)
+    if (late_photon[ell] != fine[count - 1].photon[ell])
+      goto out_free;
+  const camb_scalar_sample_t *a = coarse + count - 1, *b = fine + count - 1;
+
+  if (fabs(b->matter.cdm_contrast) < 1. || fabs(b->massive.density) < 1. ||
+      fabs(a->matter.cdm_contrast / b->matter.cdm_contrast - 1.) > 1e-4 ||
+      fabs(a->massive.density / b->massive.density - 1.) > 1e-4)
+    goto out_free;
+  if (camb_scalar_sources(&history, .002, coarse, temperature, polter) ||
+      cmb_temperature_transfer(20, .002, &history, temperature, count,
+			       &t_coarse) ||
+      cmb_polarization_transfer(20, .002, &history, polter, count, &e_coarse) ||
+      camb_scalar_sources(&history, .002, fine, temperature, polter) ||
+      cmb_temperature_transfer(20, .002, &history, temperature, count,
+			       &t_fine) ||
+      cmb_polarization_transfer(20, .002, &history, polter, count, &e_fine) ||
+      fabs(t_fine) < 1e-6 || fabs(e_fine) < 1e-8 ||
+      fabs(t_coarse / t_fine - 1.) > 1e-3 ||
+      fabs(e_coarse / e_fine - 1.) > 1e-3)
+    goto out_free;
+  if (camb_scalar_spectra_lensing(&cosmology, &history, ells, 2, k, powers, 3,
+				  1., spectra, lensing))
+    goto out_free;
+  for (size_t i = 0; i < 2; ++i) {
+    angular_power_t gr = spectra[i].gr_dl, lqc = spectra[i].lqc_dl;
+
+    if (spectra[i].ell != ells[i] || !(gr.tt > 0.) || !(gr.ee > 0.) ||
+	gr.te == 0. || gr.bb != 0. || lqc.bb != 0. ||
+	fabs(lqc.tt / gr.tt - 2.) > 1e-13 ||
+	fabs(lqc.ee / gr.ee - 2.) > 1e-13 ||
+	fabs(lqc.te / gr.te - 2.) > 1e-13 || !(lensing[i].gr_phi_phi > 0.) ||
+	fabs(lensing[i].lqc_phi_phi / lensing[i].gr_phi_phi - 2.) > 1e-13)
+      goto out_free;
+  }
+  if (camb_scalar_lensed(&cosmology, &history, k, powers, 3, 20, 4, 1., 0,
+			 lensed_lqc, lensed_gr))
+    goto out_free;
+  for (int ell = 2; ell <= 4; ++ell) {
+    const cmb_point_t *lqc = lensed_lqc + ell, *gr = lensed_gr + ell;
+
+    if (!(gr->tt > 0.) || !(gr->ee > 0.) || !(gr->bb > 0.) ||
+	!(gr->phi_phi > 0.) || fabs(lqc->phi_phi / gr->phi_phi - 2.) > 1e-13 ||
+	fabs(lqc->bb / gr->bb - 4.) > .02) {
+      fprintf(stderr, "Native lensed scalar spectrum failed at ell=%d\n", ell);
+      goto out_free;
+    }
+  }
+  rc = 0;
+out_free:
+  free(photon);
+  cmb_history_release(&history);
+  free(polter);
+  free(temperature);
+  free(fine);
+  free(coarse);
+  return rc;
+}
+
+static int dark_energy_fluid(void)
+{
+  const cmb_cosmology_t model = {67.4,	.0224, .12,    0., 0.,
+				 3.046, .245,  2.7255, 1.};
+  cmb_history_t history = {0};
+  camb_scalar_sample_t *samples = NULL;
+  double coarse;
+  int rc = 1;
+
+  if (camb_cmb_history_build_cpl(&model, -.85, .3, 1001, 0., 0, &history))
+    goto out_free;
+  samples = calloc(history.count, sizeof *samples);
+  if (!samples ||
+      camb_scalar_evolve(&model, &history, .002, CAMB_ADIABATIC, 1., samples))
+    goto out_free;
+  coarse = samples[history.count - 1].dark_energy_contrast;
+  if (samples[0].dark_energy_contrast != 0. ||
+      camb_scalar_evolve(&model, &history, .002, CAMB_ADIABATIC, .5, samples))
+    goto out_free;
+  double fine = samples[history.count - 1].dark_energy_contrast;
+
+  if (!(fabs(fine) > 1e-5) || fabs(coarse / fine - 1.) > 1e-3)
+    goto out_free;
+  cmb_history_release(&history);
+  /* w crosses -1 at a=1/2. PPF Gamma replaces the fluid velocity. */
+  if (camb_cmb_history_build_cpl(&model, -1.2, .4, 1001, 0., 0., &history) ||
+      camb_scalar_evolve(&model, &history, .002, CAMB_ADIABATIC, 1., samples))
+    goto out_free;
+  coarse = samples[history.count - 1].dark_energy_gamma;
+  if (camb_scalar_evolve(&model, &history, .002, CAMB_ADIABATIC, .5, samples))
+    goto out_free;
+  fine = samples[history.count - 1].dark_energy_gamma;
+  if (!(fabs(fine) > 1e-8) || fabs(coarse / fine - 1.) > 1e-3)
+    goto out_free;
+  rc = 0;
+out_free:
+  free(samples);
+  cmb_history_release(&history);
+  return rc;
+}
+
+static int nonlinear_lensing(void)
+{
+  const cmb_cosmology_t model = {67.4,	.0224, .12,    0., 0.,
+				 3.046, .245,  2.7255, 1.};
+  const double k[] = {.003, .03, .3};
+  const int ell = 20;
+  const transfer_power_t powers[] = {{2.1e-9, 0., 1e-19, 0.},
+				     {2.1e-9, 0., 1e-19, 0.},
+				     {2.1e-9, 0., 1e-19, 0.}};
+  cmb_history_t history = {0};
+  camb_lensing_power_t linear, nonlinear;
+  angular_result_t a, b;
+  int rc = 1;
+
+  if (cmb_history_build_early(&model, 1001, 1e-8, 400, &history))
+    goto out_free;
+  const size_t epochs[] = {history.count * 3 / 4, history.count - 1};
+
+  if (camb_scalar_spectra_lensing(&model, &history, &ell, 1, k, powers, 3, 1.,
+				  &a, &linear) ||
+      camb_scalar_spectra_halofit(&model, &history, &ell, 1, k, powers, 3, 1.,
+				  epochs, 2, CAMB_HALOFIT_TAKAHASHI, &b,
+				  &nonlinear) ||
+      a.lqc_cl.tt != b.lqc_cl.tt || a.lqc_cl.ee != b.lqc_cl.ee ||
+      a.lqc_cl.te != b.lqc_cl.te || linear.gr_phi_phi != nonlinear.gr_phi_phi ||
+      fabs(nonlinear.lqc_phi_phi / linear.lqc_phi_phi - 1.) < 1e-8)
+    goto out_free;
+  rc = 0;
+out_free:
+  cmb_history_release(&history);
+  return rc;
+}
+
+static int acoustic_mode(void)
+{
+  const cmb_cosmology_t cosmology = {67.4,  .0224, .12,	   .054, .06,
+				     3.046, .245,  2.7255, 1.};
+  const size_t count = 1401, prefix = 400;
+  const double k = .1;
+  cmb_history_t history = {0};
+  camb_scalar_sample_t *samples = calloc(count + prefix, sizeof *samples);
+  double coarse, fine;
+  int rc = 1;
+
+  if (!samples ||
+      cmb_history_build_early(&cosmology, count, 1e-8, prefix, &history) ||
+      !(k * history.background[prefix].eta > .1) ||
+      camb_scalar_evolve(&cosmology, &history, k, CAMB_ADIABATIC, 1., samples))
+    goto out_free;
+  coarse = samples[history.count - 1].matter.cdm_contrast;
+  if (camb_scalar_evolve(&cosmology, &history, k, CAMB_ADIABATIC, .5, samples))
+    goto out_free;
+  fine = samples[history.count - 1].matter.cdm_contrast;
+  if (!isfinite(coarse) || !(fabs(fine) > 1.) ||
+      fabs(coarse / fine - 1.) > 1e-3)
+    goto out_free;
+  rc = 0;
+out_free:
+  cmb_history_release(&history);
+  free(samples);
+  return rc;
+}
+
+static int camb_reference(void)
+{
+  /* CAMB 1.6.6, z=0, accuracy and lAccuracyBoost=2. The table stores
+	 * density/k^2 and k^2*Weyl/k^2; restore density at the same k.
+	 * Tolerances record the current error envelope, not production parity.
+	 */
+  static const struct {
+    double k, cdm, baryon, weyl, tolerance;
+  } reference[] = {
+      {.0021260541696101428, 84.738695574358545, 84.733696336755216,
+       -.44554507732391357, .001},
+      {.020171439792960887, 3548.7877049034655, 3531.2134423198627,
+       -.20712266862392426, .001},
+      {.099339599907398227, 16264.167226672615, 16191.701420669606,
+       -.039141941815614700, .001},
+  };
+  const cmb_cosmology_t cosmology = {67.4,  .0224, .12,	   .054, 0.,
+				     3.046, .245,  2.7255, 1.};
+  const size_t count = 4001, prefix = 800;
+  cmb_history_t history = {0};
+  camb_scalar_sample_t *samples = calloc(count + prefix, sizeof *samples);
+  int rc = 1;
+
+  if (!samples ||
+      cmb_history_build_early(&cosmology, count, 1e-8, prefix, &history))
+    goto out_free;
+  for (size_t i = 0; i < sizeof reference / sizeof reference[0]; ++i) {
+    if (camb_scalar_evolve(&cosmology, &history, reference[i].k, CAMB_ADIABATIC,
+			   .5, samples))
+      goto out_free;
+
+    const camb_scalar_sample_t *row = samples + history.count - 1;
+    double residual =
+	fmax(fabs(row->matter.cdm_contrast / reference[i].cdm - 1.),
+	     fmax(fabs(row->matter.baryon_contrast / reference[i].baryon - 1.),
+		  fabs(row->weyl / reference[i].weyl - 1.)));
+
+    printf("CAMB transfer k=%.9g max relative residual=%.6g\n", reference[i].k,
+	   residual);
+    if (!(residual <= reference[i].tolerance))
+      goto out_free;
+  }
+  rc = 0;
+out_free:
+  cmb_history_release(&history);
+  free(samples);
+  return rc;
+}
+
+static int initial_conditions(void)
+{
+  const camb_neutrino_mode_t mode = {.1, 0., 0.};
+  const double weights[CAMB_SCALAR_INITIAL_COUNT] = {-2., 3., 0., 0., 0.};
+  camb_scalar_initial_t adiabatic, cdm, baryon, density, velocity, mixed;
+  const double eta = .1, matter_time = .02, rv = .4, rc = .8;
+  const double x2 = .0001;
+
+  if (camb_scalar_initial(&mode, eta, matter_time, rv, rc, CAMB_ADIABATIC, NULL,
+			  &adiabatic) ||
+      camb_scalar_initial(&mode, eta, matter_time, rv, rc,
+			  CAMB_CDM_ISOCURVATURE, NULL, &cdm) ||
+      camb_scalar_initial(&mode, eta, matter_time, rv, rc,
+			  CAMB_BARYON_ISOCURVATURE, NULL, &baryon) ||
+      camb_scalar_initial(&mode, eta, matter_time, rv, rc,
+			  CAMB_NEUTRINO_DENSITY_ISOCURVATURE, NULL, &density) ||
+      camb_scalar_initial(&mode, eta, matter_time, rv, rc,
+			  CAMB_NEUTRINO_VELOCITY_ISOCURVATURE, NULL,
+			  &velocity) ||
+      camb_scalar_initial(&mode, eta, matter_time, rv, rc, CAMB_ADIABATIC,
+			  weights, &mixed))
+    return 1;
+  if (fabs(adiabatic.photon[0] - x2 * .996 / 3.) > 1e-14 ||
+      fabs(adiabatic.matter.eta_k + .0999996686746988) > 1e-14 ||
+      adiabatic.matter.cdm_contrast != adiabatic.matter.baryon_contrast ||
+      fabs(cdm.matter.cdm_contrast - cdm.matter.baryon_contrast - 1.) > 1e-14 ||
+      fabs(baryon.matter.baryon_contrast - baryon.matter.cdm_contrast - 1.) >
+	  1e-14 ||
+      fabs((1. - rv) * density.photon[0] + rv * density.massless[0]) > 1e-14 ||
+      fabs(velocity.massless[3] - (3. / 7.) * x2 / 6.6) > 1e-14 ||
+      fabs(mixed.matter.cdm_contrast - 2. * adiabatic.matter.cdm_contrast -
+	   3. * cdm.matter.cdm_contrast) > 1e-14)
+    return 1;
+  return 0;
+}
+
+static int camb_dark_energy_reference(void)
+{
+  /* CAMB 1.6.6, z=0, massless neutrinos, reionization off, both accuracy
+	 * boosts set to 2. Columns are raw CDM, baryon and Weyl transfers.
+	 */
+  static const struct {
+    double w0, wa, transfer[3][3];
+  } reference[] = {
+      {-.85,
+       .3,
+       {{77.74402991008660, 77.73903067248328, -.4095054864883423},
+	{3237.3720730183945, 3219.8366681416992, -.1889369338750839},
+	{14835.760919664497, 14763.417234568347, -.03570194914937019}}},
+      {-1.2,
+       .4,
+       {{86.25871693172273, 86.25371769411942, -.4532165229320526},
+	{3614.4368852273997, 3596.8577399999972, -.2109571993350983},
+	{16565.173058277087, 16492.689982650885, -.039866853505373}}},
+  };
+  const double k[] = {.0021260541696101428, .020171439792960887,
+		      .099339599907398227};
+  const cmb_cosmology_t model = {67.4,	.0224, .12,    0., 0.,
+				 3.046, .245,  2.7255, 1.};
+  enum { count = 4001, prefix = 800 };
+  cmb_history_t history = {0};
+  camb_scalar_sample_t *samples = calloc(count + prefix, sizeof *samples);
+  int rc = 1;
+
+  if (!samples)
+    return 1;
+  for (size_t j = 0; j < sizeof reference / sizeof reference[0]; ++j) {
+    double maximum = 0.;
+
+    if (camb_cmb_history_build_cpl(&model, reference[j].w0, reference[j].wa,
+				   count, 1e-8, prefix, &history))
+      goto out_free;
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; ++i) {
+      if (camb_scalar_evolve(&model, &history, k[i], CAMB_ADIABATIC, .5,
+			     samples))
+	goto out_free;
+      const camb_scalar_sample_t *row = samples + history.count - 1;
+      const double values[] = {row->matter.cdm_contrast,
+			       row->matter.baryon_contrast, row->weyl};
+
+      for (size_t m = 0; m < sizeof values / sizeof values[0]; ++m) {
+	double residual = fabs(values[m] / reference[j].transfer[i][m] - 1.);
+
+	if (!(residual <= .001))
+	  goto out_free;
+	maximum = fmax(maximum, residual);
+      }
+    }
+    printf("CAMB CPL transfer w0=%g wa=%g max relative "
+	   "residual=%.6g\n",
+	   reference[j].w0, reference[j].wa, maximum);
+    cmb_history_release(&history);
+  }
+  rc = 0;
+out_free:
+  cmb_history_release(&history);
+  free(samples);
+  return rc;
+}
+
+/** Compare unlensed CAMB 1.6.6 transfers integrated over the same finite band. */
+static int camb_initial_angular_reference(void)
+{
+  const cmb_cosmology_t cosmology = {
+      67.4, .0224, .12, .054, 0., 3.046, .245, 2.7255, 1.,
+  };
+  const int ell = 3;
+  const double weights[] = {-1., .2, -.1, .03, .01};
+  const camb_scalar_initial_condition_t initial[] = {
+      {.weights = weights},
+      {.mode = CAMB_CDM_ISOCURVATURE},
+  };
+  const double reference[][3] = {
+      {1.2138199783670207e-11, 1.2692845760727883e-18, 5.0332974042345845e-16},
+      {3.3866350765602248e-12, 8.2319714122090338e-19, -1.2553394899053559e-15},
+  };
+  enum { k_count = 33 };
+  double k[k_count];
+  transfer_power_t power[k_count];
+  cmb_history_t history = {0};
+  int rc = 1;
+
+  if (cmb_history_build_early(&cosmology, 4001, 1e-8, 800, &history))
+    return 1;
+  for (size_t i = 0; i < k_count; ++i) {
+    k[i] = .001 * exp(log(2.) * (double)i / (k_count - 1));
+    double p = 2.1e-9 * pow(k[i] / .05, -.035);
+    power[i] = (transfer_power_t){.scalar = p, .gr_scalar = p};
+  }
+  for (size_t i = 0; i < sizeof initial / sizeof initial[0]; ++i) {
+    angular_result_t out;
+    if (camb_scalar_spectra_initial(&cosmology, &history, &ell, 1, k, power,
+				    k_count, 1., initial + i, &out, NULL) ||
+	fabs(out.gr_cl.tt / reference[i][0] - 1.) > .015 ||
+	fabs(out.gr_cl.ee / reference[i][1] - 1.) > .015 ||
+	fabs(out.gr_cl.te / reference[i][2] - 1.) > .015)
+      goto out;
+  }
+  rc = 0;
+out:
+  cmb_history_release(&history);
+  return rc;
+}
+
+static int hierarchy_rhs(void)
+{
+  const camb_neutrino_mode_t mode = {1., 0., .5};
+  camb_scalar_background_t background = {
+      .conformal_hubble = 2.,
+      .cdm_density = 2.,
+      .baryon_density = 1.,
+      .photon_density = 1.,
+      .opacity = 2.,
+  };
+  const camb_scalar_matter_t matter = {1., 1., 0., .25};
+  const camb_scalar_stress_t additional = {2., -.5};
+  const double photon[] = {2., .25, .1, .2};
+  const double polarization[] = {.25, .3};
+  const double neutrino[] = {1., .25, .5};
+  camb_scalar_matter_t dot;
+  camb_scalar_metric_t metric;
+  double photon_dot[4], polarization_dot[2], neutrino_dot[3];
+
+  if (camb_scalar_rhs(&mode, &background, &matter, &additional, photon, 4,
+		      polarization, 2, neutrino, 3, 0, 0, &dot, &metric,
+		      photon_dot, polarization_dot, neutrino_dot))
+    return 1;
+  /* Total delta density is 6 and total flux is zero. */
+  if (fabs(metric.expansion - 2.) > 1e-14 || fabs(metric.shear - 2.) > 1e-14 ||
+      dot.eta_k != 0. || dot.cdm_contrast != -2. ||
+      dot.baryon_contrast != -2.25 ||
+      fabs(dot.baryon_velocity + 2. / 3.) > 1e-14 ||
+      fabs(photon_dot[0] + 35. / 12.) > 1e-14 ||
+      fabs(photon_dot[1] - 23. / 30.) > 1e-14 ||
+      fabs(photon_dot[3] + .7) > 1e-14 ||
+      fabs(polarization_dot[0] + .28) > 1e-14 ||
+      fabs(polarization_dot[1] + .75) > 1e-14 ||
+      fabs(neutrino_dot[2] - 7. / 6.) > 1e-14)
+    return 1;
+
+  /* Higher opacity suppresses the tight-coupling photon quadrupole. */
+  background.opacity = 100.;
+  if (camb_scalar_rhs(&mode, &background, &matter, &additional, photon, 2, NULL,
+		      0, neutrino, 3, 1, 1, &dot, &metric, photon_dot, NULL,
+		      neutrino_dot) ||
+      fabs(metric.photon_quadrupole - .016) > 1e-14 ||
+      fabs(neutrino_dot[2] - 13. / 6.) > 1e-14)
+    return 1;
+  /* The dipole and baryon momentum equations exchange equal and
+	 * opposite momentum, including during tight coupling.
+	 */
+  double photon_streaming = (photon[0] - 2. * metric.photon_quadrupole) / 3.;
+  double baryon_drag = background.baryon_density *
+		       (dot.baryon_velocity +
+			background.conformal_hubble * matter.baryon_velocity);
+  double photon_drag =
+      background.photon_density * (photon_dot[1] - photon_streaming);
+
+  if (fabs(baryon_drag + photon_drag) > 1e-14)
+    return 1;
+  return 0;
+}
+
+static int curved_scalar_evolution(void)
+{
+  const cmb_cosmology_t cosmology = {.hubble = 67.4,
+				     .omega_b = .0224,
+				     .omega_c = .12,
+				     .tau = .054,
+				     .neff = 3.046,
+				     .helium_y = .245,
+				     .temperature = 2.7255};
+  static const double ref[][4] = {
+      {.05, .002000631713005749, 72.04533386230469, -1.7089820403271005e-6},
+      {-.05, .0020102423942963176, 79.79178619384766, -1.8998870245923172e-6},
+      {.05, .002000631713005749, 73.1641616821289, -1.7341343436783063e-6},
+      {-.05, .0020102423942963176, 81.42850494384766, -1.9371032067283522e-6},
+  };
+  enum { count = 4001 };
+  camb_scalar_sample_t *sample = calloc(count, sizeof *sample);
+  if (!sample)
+    return 1;
+  int failure = 0;
+  for (size_t i = 0; i < sizeof ref / sizeof ref[0]; ++i) {
+    cmb_history_t history = {0};
+    double k = ref[i][1];
+    if (camb_cmb_history_build_curved(&cosmology, ref[i][0], i < 2 ? -1. : -1.2,
+				      i < 2 ? 0. : .4, count, NULL, &history) ||
+	camb_scalar_evolve(&cosmology, &history, k, CAMB_ADIABATIC, .5,
+			   sample)) {
+      failure = 1;
+    } else {
+      double density = sample[count - 1].matter.cdm_contrast;
+      double weyl = k * k * sample[count - 1].weyl;
+      printf("Curved CAMB transfer omk=%g: CDM %.9g, k^2 Weyl %.9g\n",
+	     ref[i][0], density, weyl);
+      if (fabs(density / ref[i][2] - 1.) > .003 ||
+	  fabs(weyl / ref[i][3] - 1.) > .003)
+	failure = 1;
+      if (i < 2) {
+	const int ells[] = {2, 4};
+	double modes[] = {.0005, .001, .002};
+	transfer_power_t power[3];
+	angular_result_t spectra[2];
+	camb_lensing_power_t lensing[2];
+
+	for (size_t j = 0; j < 3; ++j) {
+	  double nu = (double)j + 3.;
+
+	  power[j] = (transfer_power_t){.scalar = 2.e-9, .gr_scalar = 2.e-9};
+	  if (history.spatial_curvature > 0.)
+	    modes[j] = sqrt(history.spatial_curvature * (nu * nu - 1.));
+	}
+	if (camb_scalar_spectra_lensing(&cosmology, &history, ells, 2, modes,
+					power, 3, 1., spectra, lensing)) {
+	  failure = 1;
+	} else {
+	  for (size_t j = 0; j < 2; ++j)
+	    if (!(spectra[j].gr_dl.tt > 0.) || !(spectra[j].gr_dl.ee > 0.) ||
+		!(lensing[j].gr_phi_phi > 0.) ||
+		spectra[j].gr_cl.tt != spectra[j].lqc_cl.tt)
+	      failure = 1;
+	}
+      }
+    }
+    cmb_history_release(&history);
+  }
+  free(sample);
+  return failure;
+}
+int main(int argc, char **argv)
+{
+  const test_case_t cases[] = {
+      TEST_CASE(hierarchy_rhs),
+      TEST_CASE(initial_conditions),
+      TEST_CASE(integrated_scalar),
+      TEST_CASE(dark_energy_fluid),
+      TEST_CASE(nonlinear_lensing),
+      TEST_CASE(acoustic_mode),
+      TEST_CASE(camb_reference),
+      TEST_CASE(curved_scalar_evolution),
+      TEST_CASE(camb_dark_energy_reference),
+      TEST_CASE(camb_initial_angular_reference),
+  };
+  return run_test_cases(argc, argv, cases, sizeof cases / sizeof cases[0]);
+}

@@ -1,0 +1,7 @@
+{
+  "cmake.buildDirectory": "${workspaceFolder}/obj",
+  "cmake.configureOnOpen": false,
+  "cmake.parallelJobs": 0,
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "files.eol": "\n"
+}

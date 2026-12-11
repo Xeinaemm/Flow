@@ -1,0 +1,1024 @@
+# Register at configure time. In script mode CTest runs one macro per process.
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    foreach(case IN ITEMS
+        version
+        background_open
+        background_closed
+        background_distance
+        recombination_curvature
+        build_check
+        build_check_modified_worker
+        background_check
+        cmb_help
+        reionization_exponential
+        reionization_tanh_width
+        reionization_helium_switch
+        reionization_fixed_redshift
+        recombination_epochs
+        cmb_bao
+        saha_equilibrium
+        recombination
+        saha_zero_density
+        init_db
+        init_db_existing
+        registry_relative
+        registry_absolute
+        registry_missing
+        build_check_missing_worker
+        scalar_missing_run
+        cmb_power_law_planck_low
+        ratio_grid_valid
+        tensor_consistency
+        ratio_grid_lensing
+        ratio_grid_matter
+        ratio_grid_invalid
+        matter_second_order
+        curved_matter_second_order
+        matter_initial_cdm
+        matter_initial_neutrino_velocity
+        matter_initial_vector
+        cmb_initial_cdm
+        cmb_scalar_curvature
+        cmb_tensor_curvature
+        cmb_scalar_curved_halofit
+        cmb_source_windows
+        cmb_21cm
+        matter_growth_today
+        matter_growth_massive
+        matter_curvature
+        matter_halofit
+        halofit_smith
+        halofit_bird
+        halofit_peacock
+        halofit_takahashi_cutoff
+        halofit_casarini
+        halofit_mead2020
+        halofit_mead2020_feedback
+        halofit_mead2015
+        halofit_mead2016
+        lensing_mead2020
+        lensing_mead2016
+        lensing_disabled
+        matter_mead2020_massive
+        checkpoint_run
+        study_plan_removed)
+        add_test(NAME "cli_${case}" COMMAND "${CMAKE_COMMAND}"
+            "-DCASE=${case}" "-DPARENT=$<TARGET_FILE:parent>" "-DWORKER=$<TARGET_FILE:worker>"
+            "-DPLANCK_DATA=${PLANCK_DATA}" "-DROOT=${CMAKE_CURRENT_BINARY_DIR}/cli-fixture"
+            -P "${CMAKE_CURRENT_LIST_FILE}")
+        set_tests_properties("cli_${case}" PROPERTIES TIMEOUT 180 LABELS cli)
+    endforeach()
+    return()
+endif()
+
+cmake_minimum_required(VERSION 3.20)
+
+function(run expected)
+    execute_process(COMMAND "${PARENT}" ${ARGN} WORKING_DIRECTORY "${ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    if(NOT rc EQUAL 0 OR NOT out MATCHES "${expected}")
+        message(FATAL_ERROR "CLI ${ARGN}: ${rc}\n${out}\n${err}")
+    endif()
+    set(last_output "${out}" PARENT_SCOPE)
+endfunction()
+
+# CAMB 1.6.6 background with w0=-0.9 and wa=0.15, sampled at z=1.
+function(check_curved_background omk h_low h_high da_low da_high)
+    run("\"model\":\"curved-cpl-single-massive-thermal-neutrino\"" late-background
+        --hubble 67.4 --omega-b 0.0224 --omega-c 0.12 --temperature 2.7255
+        --neff 3.046 --sum-mnu 0 --omk "${omk}" --w0 -0.9 --wa 0.15
+        --a-min 0.5 --nodes 2 --points)
+    string(REGEX MATCH "\\{\"event\":\"late_background_point\",\"a\":0.5,[^}]+}"
+        point "${last_output}")
+    string(JSON hubble GET "${point}" hubble)
+    string(JSON distance GET "${point}" angular_distance_mpc)
+    if(hubble LESS h_low OR hubble GREATER h_high OR distance LESS da_low OR distance GREATER da_high)
+        message(FATAL_ERROR "Curved background differs from CAMB for omk=${omk}: H=${hubble}, DA=${distance}")
+    endif()
+endfunction()
+
+function(curved_visibility omk out)
+    run("\"event\":\"recombination\"" recombination --hubble 67.4
+        --omega-b 0.0224 --omega-c 0.120 --temperature 2.7255 --neff 3.046
+        --sum-mnu 0 --helium-y 0.245 --omk "${omk}" --w0 -0.9 --wa 0.15
+        --nodes 4001)
+    string(STRIP "${last_output}" summary)
+    string(JSON peak GET "${summary}" sampled_peak_visibility_mpc_inv)
+    set("${out}" "${peak}" PARENT_SCOPE)
+endfunction()
+
+# CAMB 1.6.6 at z=20, k=0.03 Mpc^-1, and zero massive neutrinos.
+function(check_matter_initial minimum maximum)
+    run("\"event\":\"cmb_matter_power\"" cmb --matter-power 20 --power-law
+        --k-min 0.001 --k-max 0.03 --k-nodes 3 --sum-mnu 0 ${ARGN})
+    string(REGEX MATCHALL "\\{[^}]+}" rows "${last_output}")
+    list(GET rows 2 row)
+    string(JSON power GET "${row}" gr_linear_mpc3)
+    if(power LESS minimum OR power GREATER maximum)
+        message(FATAL_ERROR "CAMB initial condition ${ARGN} produced P(k)=${power}")
+    endif()
+endfunction()
+
+# CAMB 1.6.6 at z=0 and k=1 Mpc^-1: original 819.09, Bird 825.55,
+# and Peacock 834.79 Mpc^3. The intervals also distinguish the branches.
+function(check_halofit_model model minimum maximum)
+    run("\"nonlinear_model\":\"halofit-${model}\"" cmb --matter-power 0
+        --power-law --halofit-model "${model}" --sum-mnu 0
+        --k-min 0.001 --k-max 1 --k-nodes 49 ${ARGN})
+    string(REGEX MATCHALL "\\{[^}]+}" model_rows "${last_output}")
+    list(GET model_rows 48 model_last)
+    string(JSON power GET "${model_last}" gr_halofit_mpc3)
+    if(power LESS minimum OR power GREATER maximum)
+        message(FATAL_ERROR "Halofit ${model} disagrees with CAMB at k=1: ${power}")
+    endif()
+endfunction()
+
+function(check_lensing_power ell minimum maximum)
+    string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":${ell},[^}]+}"
+        point "${last_output}")
+    if(point STREQUAL "")
+        message(FATAL_ERROR "Missing GR lensing spectrum at L=${ell}")
+    endif()
+    string(JSON power GET "${point}" phi_phi)
+    if(power LESS minimum OR power GREATER maximum)
+        message(FATAL_ERROR "CMB lensing power at L=${ell} is ${power}, expected [${minimum}, ${maximum}]")
+    endif()
+endfunction()
+
+function(init_fixture_db)
+    run("\"passed\":true" init-db --db "${db}")
+endfunction()
+
+function(check_db_unchanged before)
+    file(SHA256 "${ROOT}/${db}" after)
+    if(NOT before STREQUAL after)
+        message(FATAL_ERROR "Read-only registry or rejected initialization changed database")
+    endif()
+endfunction()
+
+function(write_ratio_grid)
+    file(WRITE "${ROOT}/ratio-grid.txt" "2 2\n0.001 0.01\n0 2 2\n10 1 1\n")
+endfunction()
+
+macro(cli_version)
+    run("parent; SQLite" --version)
+endmacro()
+
+macro(cli_background_open)
+    check_curved_background(0.05 127.23 127.25 1647.27 1647.47)
+endmacro()
+
+macro(cli_background_closed)
+    check_curved_background(-0.05 122.39 122.42 1671.55 1671.75)
+endmacro()
+
+macro(cli_background_distance)
+    foreach(omk IN ITEMS 0.05 -0.05)
+        run("\"event\":\"late_background_distance\"" late-background --hubble 67.4
+            --omega-b 0.0224 --omega-c 0.12 --temperature 2.7255 --neff 3.046
+            --sum-mnu 0 --omk "${omk}" --w0 -0.9 --wa 0.15 --nodes 5
+            --observer-z 0.5 --source-z 2 --redshift 0.57 --conformal-time 12000)
+        string(REGEX MATCH "\\{\"event\":\"late_background_distance\",[^}]+}" row "${last_output}")
+        string(JSON distance GET "${row}" angular_distance_mpc)
+        string(JSON elapsed GET "${row}" elapsed_gyr)
+        # CAMB 1.6.6 gives 1070.559409 and 1101.474373 Mpc, respectively.
+        if((omk GREATER 0 AND (distance LESS 1070.54 OR distance GREATER 1070.58)) OR
+           (omk LESS 0 AND (distance LESS 1101.45 OR distance GREATER 1101.50)))
+            message(FATAL_ERROR "Unexpected angular diameter distance: ${row}")
+        endif()
+        # CAMB's direct interval at AccuracyBoost=5 gives 5.054276 and 5.244386 Gyr.
+        if((omk GREATER 0 AND (elapsed LESS 5.05425 OR elapsed GREATER 5.05430)) OR
+           (omk LESS 0 AND (elapsed LESS 5.24436 OR elapsed GREATER 5.24442)))
+            message(FATAL_ERROR "Unexpected physical time interval: ${row}")
+        endif()
+        string(REGEX MATCH "\\{\"event\":\"late_background_redshift\",[^}]+}" row "${last_output}")
+        string(JSON volume GET "${row}" bao_volume_mpc)
+        string(JSON sound_horizon GET "${row}" sound_horizon_mpc)
+        string(JSON age GET "${row}" age_gyr)
+        # CAMB gives D_V=1992.956608 and 2032.240086 Mpc, respectively.
+        if((omk GREATER 0 AND (volume LESS 1992.94 OR volume GREATER 1992.98)) OR
+           (omk LESS 0 AND (volume LESS 2032.22 OR volume GREATER 2032.26)))
+            message(FATAL_ERROR "Unexpected BAO volume distance: ${row}")
+        endif()
+        # CAMB gives sound horizons of 1156.99261 and 1168.74353 Mpc and ages of
+        # 7.782517 and 8.042738 Gyr at AccuracyBoost=5.
+        if((omk GREATER 0 AND (sound_horizon LESS 1156.98 OR sound_horizon GREATER 1157.01 OR
+                              age LESS 7.78248 OR age GREATER 7.78255)) OR
+           (omk LESS 0 AND (sound_horizon LESS 1168.73 OR sound_horizon GREATER 1168.76 OR
+                           age LESS 8.04270 OR age GREATER 8.04277)))
+            message(FATAL_ERROR "Unexpected age or sound horizon: ${row}")
+        endif()
+        string(REGEX MATCH "\\{\"event\":\"late_background_conformal_time\",[^}]+}" row "${last_output}")
+        string(JSON redshift GET "${row}" z)
+        # CAMB gives z=0.47914917 and 0.55855650 at eta=12000 Mpc.
+        if((omk GREATER 0 AND (redshift LESS 0.479145 OR redshift GREATER 0.479154)) OR
+           (omk LESS 0 AND (redshift LESS 0.558552 OR redshift GREATER 0.558561)))
+            message(FATAL_ERROR "Unexpected redshift at conformal time: ${row}")
+        endif()
+    endforeach()
+    run("\"source_z\":0.5,\"angular_distance_mpc\":0," late-background --hubble 67.4
+        --omega-b 0.0224 --omega-c 0.12 --temperature 2.7255 --neff 3.046
+        --sum-mnu 0 --nodes 5 --observer-z 2 --source-z 0.5)
+    string(REGEX MATCH "\\{\"event\":\"late_background_distance\",[^}]+}" row "${last_output}")
+    string(JSON elapsed GET "${row}" elapsed_gyr)
+    if(NOT elapsed LESS 0)
+        message(FATAL_ERROR "Reversed redshifts must give a negative physical interval: ${row}")
+    endif()
+endmacro()
+
+macro(cli_recombination_curvature)
+    # CAMB predicts a higher peak visibility for positive curvature density.
+    # Check the curvature response while allowing the baseline recombination offset.
+    curved_visibility(0.05 open_peak)
+    curved_visibility(0 flat_peak)
+    curved_visibility(-0.05 closed_peak)
+    if(NOT open_peak GREATER flat_peak OR NOT flat_peak GREATER closed_peak)
+        message(FATAL_ERROR "Curved recombination has the wrong visibility ordering")
+    endif()
+endmacro()
+
+macro(cli_build_check)
+    run("\"passed\":true" build-check)
+endmacro()
+
+macro(cli_build_check_modified_worker)
+    # The installed parent must reject a modified sibling without launching it.
+    file(MAKE_DIRECTORY "${ROOT}/bad-pair")
+    file(COPY "${PARENT}" "${WORKER}" DESTINATION "${ROOT}/bad-pair")
+    file(APPEND "${ROOT}/bad-pair/${worker_name}" "changed")
+    execute_process(COMMAND "${ROOT}/bad-pair/${parent_name}" build-check RESULT_VARIABLE bad_rc OUTPUT_VARIABLE bad_out)
+    if(NOT bad_rc EQUAL 1 OR NOT bad_out MATCHES "\"passed\":false")
+        message(FATAL_ERROR "Altered sibling worker was not rejected")
+    endif()
+endmacro()
+
+macro(cli_background_check)
+    run("\"passed\":true" background-check)
+endmacro()
+
+macro(cli_cmb_help)
+    run("cmb --c-scalar" cmb --help)
+    if(last_output MATCHES "--clik")
+        message(FATAL_ERROR "CMB help still advertises an external clik library")
+    endif()
+    execute_process(COMMAND "${PARENT}" cmb --history-only --clik removed-library
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE clik_rc ERROR_VARIABLE clik_err)
+    if(NOT clik_rc EQUAL 2 OR NOT clik_err MATCHES "--clik")
+        message(FATAL_ERROR "CMB did not reject --clik as an unknown option: ${clik_rc}\n${clik_err}")
+    endif()
+endmacro()
+
+macro(cli_reionization_exponential)
+    run("\"reionization_model\":\"exponential\"" cmb --history-only --reionization-exp --tau 0.054)
+    run("\"event\":\"cmb_history\"" cmb --history-only --reionization-exp
+        --omk 0.05 --w0 -0.9 --wa 0.15 --sum-mnu 0 --tau 0.054)
+    run("\"reionization_model\":\"exponential\"" cmb --history-only --sum-mnu 0
+        --tau 0.054 --reionization-complete-z 5.8 --reionization-power 1.5
+        --reionization-smoothing-width 0.1)
+    string(JSON midpoint GET "${last_output}" reionization_midpoint_z)
+    string(JSON tau GET "${last_output}" reionization_tau)
+    # CAMB 1.6.6 ExpReionization.get_zre gives 7.31198696.
+    if(midpoint LESS 7.309 OR midpoint GREATER 7.315 OR tau LESS 0.05399999 OR tau GREATER 0.05400001)
+        message(FATAL_ERROR "Unexpected custom exponential reionization history: ${last_output}")
+    endif()
+endmacro()
+
+macro(cli_reionization_helium_switch)
+    foreach(model IN ITEMS tanh exponential)
+        if(model STREQUAL "tanh")
+            set(model_option)
+            set(minimum 7.765)
+            set(maximum 7.768)
+            set(custom_minimum 7.590)
+            set(custom_maximum 7.596)
+        else()
+            set(model_option --reionization-exp)
+            set(minimum 7.190)
+            set(maximum 7.193)
+            set(custom_minimum 7.076)
+            set(custom_maximum 7.081)
+        endif()
+        run("\"helium_second_reionization\":false" cmb --history-only --sum-mnu 0
+            --tau 0.054 --no-second-helium-reionization ${model_option})
+        string(JSON midpoint GET "${last_output}" reionization_midpoint_z)
+        string(JSON tau GET "${last_output}" reionization_tau)
+        # CAMB 1.6.6 gives 7.7659794 (tanh) and 7.1911568 (exponential).
+        if(midpoint LESS minimum OR midpoint GREATER maximum OR
+           tau LESS 0.05399999 OR tau GREATER 0.05400001)
+            message(FATAL_ERROR "Unexpected ${model} history without second helium reionization: ${last_output}")
+        endif()
+        run("\"helium_second_reionization\":true" cmb --history-only --sum-mnu 0
+            --tau 0.054 --helium-reionization-z 4.2 --helium-reionization-width 0.7
+            --helium-reionization-start-z 5.2 ${model_option})
+        string(JSON midpoint GET "${last_output}" reionization_midpoint_z)
+        string(JSON tau GET "${last_output}" reionization_tau)
+        # CAMB gives 7.5918889 (tanh) and 7.0777398 (exponential).
+        if(midpoint LESS custom_minimum OR midpoint GREATER custom_maximum OR
+           tau LESS 0.05399999 OR tau GREATER 0.05400001)
+            message(FATAL_ERROR "Unexpected ${model} history with custom helium reionization: ${last_output}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_reionization_fixed_redshift)
+    foreach(model IN ITEMS tanh exponential)
+        if(model STREQUAL "tanh")
+            set(model_option)
+            set(reference_tau 0.05765036)
+            set(tau_minimum 0.05763)
+            set(tau_maximum 0.05767)
+            set(partial_minimum 0.04296)
+            set(partial_maximum 0.04300)
+        else()
+            set(model_option --reionization-exp)
+            set(reference_tau 0.06831137)
+            set(tau_minimum 0.06829)
+            set(tau_maximum 0.06833)
+            set(partial_minimum 0.05084)
+            set(partial_maximum 0.05089)
+        endif()
+        run("\"event\":\"cmb_history\"" cmb --history-only --sum-mnu 0
+            --reionization-z 8 ${model_option})
+        string(JSON midpoint GET "${last_output}" reionization_midpoint_z)
+        string(JSON tau GET "${last_output}" reionization_tau)
+        if(NOT midpoint EQUAL 8 OR tau LESS tau_minimum OR tau GREATER tau_maximum)
+            message(FATAL_ERROR "Unexpected ${model} optical depth: ${tau}, CAMB gives ${reference_tau}")
+        endif()
+        run("\"event\":\"cmb_history\"" cmb --history-only --sum-mnu 0
+            --reionization-z 8 --reionization-fraction 0.8 ${model_option})
+        string(JSON tau GET "${last_output}" reionization_tau)
+        # CAMB opacity integrals give 0.04298067 (tanh) and 0.05086557 (exponential).
+        if(tau LESS partial_minimum OR tau GREATER partial_maximum)
+            message(FATAL_ERROR "Unexpected ${model} optical depth for partial ionization: ${tau}")
+        endif()
+    endforeach()
+    run("\"reionization_tau\":0" cmb --history-only --reionization-z 0)
+endmacro()
+
+macro(cli_cmb_bao)
+    foreach(omk IN ITEMS 0.05 -0.05)
+        run("\"event\":\"cmb_bao\"" cmb --history-only --sum-mnu 0 --tau 0.054
+            --omk "${omk}" --w0 -0.9 --wa 0.15 --bao-z 0.57)
+        string(REGEX MATCH "\\{\"event\":\"cmb_bao\",[^}]+}" row "${last_output}")
+        string(JSON ratio GET "${row}" r_drag_over_dv)
+        string(JSON ap GET "${row}" alcock_paczynski)
+        # CAMB gives (0.07379217, 0.69175879) and (0.07236877, 0.67957799).
+        if((omk GREATER 0 AND (ratio LESS 0.07378 OR ratio GREATER 0.07381 OR
+                              ap LESS 0.69174 OR ap GREATER 0.69178)) OR
+           (omk LESS 0 AND (ratio LESS 0.07235 OR ratio GREATER 0.07239 OR
+                           ap LESS 0.67955 OR ap GREATER 0.67960)))
+            message(FATAL_ERROR "Unexpected BAO observables: ${row}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_recombination_epochs)
+    foreach(tau IN ITEMS 0 0.054)
+        run("\"event\":\"cmb_history\"" cmb --history-only --sum-mnu 0 --tau "${tau}")
+        string(JSON z_star GET "${last_output}" z_star)
+        string(JSON z_drag GET "${last_output}" z_drag)
+        string(JSON r_star GET "${last_output}" r_star_mpc)
+        string(JSON r_drag GET "${last_output}" r_drag_mpc)
+        string(JSON k_d GET "${last_output}" k_d_mpc_inv)
+        string(JSON theta_star GET "${last_output}" theta_star_rad)
+        string(JSON cosmomc_theta GET "${last_output}" cosmomc_theta_rad)
+        string(JSON theta_d GET "${last_output}" theta_d_rad)
+        string(JSON z_eq GET "${last_output}" z_eq)
+        string(JSON k_eq GET "${last_output}" k_eq_mpc_inv)
+        string(JSON theta_eq GET "${last_output}" theta_eq_rad)
+        string(JSON theta_rs_eq GET "${last_output}" theta_rs_eq_rad)
+        # CAMB gives (1089.8610, 1059.9857, 144.41749, 147.06761).
+        if(z_star LESS 1089.83 OR z_star GREATER 1089.90 OR
+           z_drag LESS 1059.96 OR z_drag GREATER 1060.02 OR
+           r_star LESS 144.414 OR r_star GREATER 144.421 OR
+           r_drag LESS 147.064 OR r_drag GREATER 147.071)
+            message(FATAL_ERROR "Unexpected recombination or baryon drag epoch: ${last_output}")
+        endif()
+        # CAMB gives k_D=0.14092433, theta_star=0.010396275, theta_D=0.0016048034.
+        if(k_d LESS 0.14090 OR k_d GREATER 0.14095 OR
+           theta_star LESS 0.010395 OR theta_star GREATER 0.010398 OR
+           theta_d LESS 0.0016045 OR theta_d GREATER 0.0016051 OR
+           cosmomc_theta LESS 0.01039444 OR cosmomc_theta GREATER 0.01039447)
+            message(FATAL_ERROR "Unexpected acoustic or diffusion scales: ${last_output}")
+        endif()
+        # CAMB gives z_eq=3402.683516, k_eq=0.010385415,
+        # theta_eq=0.008120885 and theta_rs_eq=0.004487106 radians.
+        if(z_eq LESS 3402.682 OR z_eq GREATER 3402.685 OR
+           k_eq LESS 0.01038540 OR k_eq GREATER 0.01038543 OR
+           theta_eq LESS 0.0081207 OR theta_eq GREATER 0.0081211 OR
+           theta_rs_eq LESS 0.0044869 OR theta_rs_eq GREATER 0.0044873)
+            message(FATAL_ERROR "Unexpected matter–radiation equality scales: ${last_output}")
+        endif()
+        if(tau EQUAL 0)
+            set(reference_z_drag "${z_drag}")
+        elseif(NOT z_drag EQUAL reference_z_drag)
+            message(FATAL_ERROR "Late reionization changed the baryon drag epoch")
+        endif()
+    endforeach()
+    run("\"event\":\"cmb_history\"" cmb --history-only --sum-mnu 0
+        --cosmomc-theta 0.010394452785444111)
+    string(JSON hubble GET "${last_output}" hubble_km_s_mpc)
+    string(JSON theta GET "${last_output}" cosmomc_theta_rad)
+    # CAMB gives this acoustic angle for H0=67.4 km/s/Mpc.
+    if(hubble LESS 67.3999 OR hubble GREATER 67.4001 OR
+       theta LESS 0.01039445278 OR theta GREATER 0.01039445280)
+        message(FATAL_ERROR "CosmoMC theta inversion did not recover H0: ${last_output}")
+    endif()
+    # CAMB 1.6.6 derives this theta-star at H0=67.4 km/s/Mpc.
+    run("\"event\":\"cmb_history\"" cmb --history-only --sum-mnu 0
+        --theta-star 0.010396274614633754)
+    string(JSON hubble GET "${last_output}" hubble_km_s_mpc)
+    string(JSON theta GET "${last_output}" theta_star_rad)
+    # Allow for differences in the recombination integrator.
+    if(hubble LESS 67.397 OR hubble GREATER 67.403 OR
+       theta LESS 0.01039627461 OR theta GREATER 0.01039627462)
+        message(FATAL_ERROR "Theta-star inversion did not recover H0: ${last_output}")
+    endif()
+endmacro()
+
+macro(cli_saha_equilibrium)
+    run("\"event\":\"saha_equilibrium\"" saha-equilibrium
+        --n-h 1e9 --helium-y 0.245 --temperature 6800)
+endmacro()
+
+macro(cli_reionization_tanh_width)
+    run("\"reionization_model\":\"tanh\"" cmb --history-only --sum-mnu 0
+        --tau 0.054 --reionization-width 2.5)
+    string(JSON midpoint GET "${last_output}" reionization_midpoint_z)
+    string(JSON tau GET "${last_output}" reionization_tau)
+    # CAMB 1.6.6 gives z_re=7.6117846 with deltazrei=2.5.
+    if(midpoint LESS 7.609 OR midpoint GREATER 7.621 OR tau LESS 0.05399999 OR tau GREATER 0.05400001)
+        message(FATAL_ERROR "Unexpected broad tanh reionization history: ${last_output}")
+    endif()
+    run("\"event\":\"cmb_history_point\"" cmb --history-only --sum-mnu 0
+        --reionization-z 8 --reionization-width 2 --points)
+    string(REGEX MATCH "\\{\"event\":\"cmb_history_point\",\"a\":0\\.04168118[0-9]*,[^}]+}" row "${last_output}")
+    string(JSON xe GET "${row}" xe)
+    # At z=22.99164146, pinned CAMB gives xe=0.00021586.
+    if(xe LESS 0.0002153 OR xe GREATER 0.0002164)
+        message(FATAL_ERROR "Tanh handoff electron fraction differs from CAMB: ${xe}")
+    endif()
+    run("\"event\":\"cmb_history_point\"" cmb --history-only --sum-mnu 0
+        --reionization-z 43 --reionization-width 3 --points)
+    string(REGEX MATCH "\\{\"event\":\"cmb_history_point\",\"a\":0\\.0163934426229508[0-9]*,[^}]+}" row "${last_output}")
+    string(JSON xe GET "${row}" xe)
+    # Pinned CAMB starts at z=67 and gives xe=0.00025512 at z=60.
+    if(xe LESS 0.0002546 OR xe GREATER 0.0002557)
+        message(FATAL_ERROR "Tanh transition above the late grid differs from CAMB: ${xe}")
+    endif()
+endmacro()
+
+macro(cli_recombination)
+    run("\"event\":\"recombination\"" recombination --hubble 67.4 --omega-b 0.0224
+        --omega-c 0.12 --temperature 2.7255 --neff 3.046 --sum-mnu 0.06
+        --helium-y 0.245 --nodes 1001)
+endmacro()
+
+macro(cli_saha_zero_density)
+    execute_process(COMMAND "${PARENT}" saha-equilibrium
+        --n-h 0 --helium-y 0.245 --temperature 6800
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE saha_bad)
+    if(NOT saha_bad EQUAL 2)
+        message(FATAL_ERROR "Saha equilibrium accepted zero hydrogen density")
+    endif()
+endmacro()
+
+macro(cli_init_db)
+    init_fixture_db()
+endmacro()
+
+macro(cli_init_db_existing)
+    init_fixture_db()
+    file(SHA256 "${ROOT}/${db}" before)
+    execute_process(COMMAND "${PARENT}" init-db --db "${db}"
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE rc)
+    if(rc EQUAL 0)
+        message(FATAL_ERROR "Existing database accepted by init-db")
+    endif()
+    check_db_unchanged("${before}")
+endmacro()
+
+macro(cli_registry_relative)
+    init_fixture_db()
+    file(SHA256 "${ROOT}/${db}" before)
+    run("\"cases\":36" registry --db "${db}" --family background)
+    check_db_unchanged("${before}")
+endmacro()
+
+macro(cli_registry_absolute)
+    init_fixture_db()
+    file(SHA256 "${ROOT}/${db}" before)
+    # Absolute paths remain supported from arbitrary working directories.
+    execute_process(COMMAND "${PARENT}" registry --db "${ROOT}/${db}" --family background
+        WORKING_DIRECTORY "${ROOT}/obj" RESULT_VARIABLE absolute_rc OUTPUT_VARIABLE absolute_out)
+    if(NOT absolute_rc EQUAL 0 OR NOT absolute_out MATCHES "\"cases\":36")
+        message(FATAL_ERROR "Explicit absolute database path was not honored")
+    endif()
+    check_db_unchanged("${before}")
+endmacro()
+
+macro(cli_registry_missing)
+    # Missing paths must fail without creating database files.
+    execute_process(COMMAND "${PARENT}" registry --db database/missing.sqlite3 --family background
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE missing_rc)
+    if(missing_rc EQUAL 0 OR EXISTS "${ROOT}/database/missing.sqlite3")
+        message(FATAL_ERROR "Missing registry created a database or succeeded")
+    endif()
+endmacro()
+
+macro(cli_build_check_missing_worker)
+    # A missing worker is a failed acquisition, not an accepted executable pair.
+    file(RENAME "${WORKER}" "${ROOT}/obj/${worker_name}")
+    execute_process(COMMAND "${PARENT}" build-check RESULT_VARIABLE missing_worker_rc OUTPUT_VARIABLE missing_worker_out)
+    if(NOT missing_worker_rc EQUAL 1 OR NOT missing_worker_out MATCHES "\"passed\":false")
+        message(FATAL_ERROR "Missing sibling worker was not rejected")
+    endif()
+endmacro()
+
+macro(cli_scalar_missing_run)
+    init_fixture_db()
+    execute_process(COMMAND "${PARENT}" cmb --c-scalar --halofit --w0 -1.2 --wa 0.4
+        --run missing-run --history instant --factor 1 --window 0.75
+        --k-min 0.001 --k-max 0.002 --k-nodes 5 --lmax 4 --lens-lmax 10
+        --db "${db}"
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE scalar_rc ERROR_VARIABLE scalar_err)
+    if(NOT scalar_rc EQUAL 1 OR NOT scalar_err MATCHES "Cannot load requested checkpoint run")
+        message(FATAL_ERROR "C scalar CLI did not reject an unknown run: ${scalar_rc}\n${scalar_err}")
+    endif()
+    execute_process(COMMAND "${PARENT}" cmb --run missing-run
+        --history instant --factor 1 --window 0.75 --db "${db}"
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE default_rc ERROR_VARIABLE default_err)
+    if(NOT default_rc EQUAL 1 OR NOT default_err MATCHES "Cannot load requested checkpoint run")
+        message(FATAL_ERROR "Default CMB projection did not reach checkpoint selection: ${default_rc}\n${default_err}")
+    endif()
+    set(lensing_args cmb --planck-lensing --run missing-run
+        --history instant --factor 1 --window 0.75 --db "${db}")
+    execute_process(COMMAND "${PARENT}" ${lensing_args} --lmax 2499
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE short_rc ERROR_VARIABLE short_err)
+    if(NOT short_rc EQUAL 2 OR NOT short_err MATCHES "Invalid CMB selection")
+        message(FATAL_ERROR "Lensing likelihood accepted incomplete spectra: ${short_rc}\n${short_err}")
+    endif()
+    if(IS_DIRECTORY "${PLANCK_DATA}/baseline/plc_3.0/lensing")
+        execute_process(COMMAND "${PARENT}" ${lensing_args} --planck-low
+            --planck-data "${PLANCK_DATA}" --a-planck 1.02
+            WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE lensing_rc ERROR_VARIABLE lensing_err)
+        if(NOT lensing_rc EQUAL 1 OR NOT lensing_err MATCHES "Cannot load requested checkpoint run")
+            message(FATAL_ERROR "Planck lensing did not reach checkpoint selection: ${lensing_rc}\n${lensing_err}")
+        endif()
+    endif()
+    if(IS_DIRECTORY "${PLANCK_DATA}/baseline/plc_3.0/hi_l/plik")
+        execute_process(COMMAND "${PARENT}" cmb --planck-pr3 --run missing-run
+            --history instant --factor 1 --window 0.75 --db "${db}"
+            --planck-data "${PLANCK_DATA}"
+            WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE planck_rc ERROR_VARIABLE planck_err)
+        if(NOT planck_rc EQUAL 1 OR NOT planck_err MATCHES "Cannot load requested checkpoint run")
+            message(FATAL_ERROR "Standalone Planck PR3 did not reach checkpoint selection: ${planck_rc}\n${planck_err}")
+        endif()
+    endif()
+endmacro()
+
+
+macro(cli_cmb_power_law_planck_low)
+    run("\"likelihood_scope\":\"planck-pr3-low-tt-ee\"" cmb --c-scalar
+        --power-law --planck-low --planck-data "${PLANCK_DATA}" --a-planck 1.02
+        --primordial-as 2.1e-9 --k-min 0.00008 --k-max 0.08 --k-nodes 65
+        --lmax 29 --lens-lmax 80 --points)
+    string(REGEX MATCH "\\{\"likelihood_scope\":[^\n]*" likelihood "${last_output}")
+    foreach(component IN ITEMS commander simall)
+        string(JSON type TYPE "${likelihood}" log_likelihood gr components ${component})
+        if(NOT type STREQUAL "NUMBER")
+            message(FATAL_ERROR "Expected a finite ${component} likelihood: ${likelihood}")
+        endif()
+    endforeach()
+    string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":2,[^}]+}" quadrupole "${last_output}")
+    string(JSON tt GET "${quadrupole}" tt)
+    string(JSON ee GET "${quadrupole}" ee)
+    string(JSON te GET "${quadrupole}" te)
+    string(JSON phi GET "${quadrupole}" phi_phi)
+    # CAMB 1.6.6 raw lensed quadrupole: 1070.709, .0324103, 2.753476,
+    # and phi-phi 8.775646e-9. Use 3% bounds for this short projection band.
+    if(tt LESS 1038.58 OR tt GREATER 1102.84 OR
+       ee LESS 0.0314379 OR ee GREATER 0.0333826 OR
+       te LESS 2.67087 OR te GREATER 2.83608 OR
+       phi LESS 8.51238e-9 OR phi GREATER 9.03891e-9)
+        message(FATAL_ERROR "CMB quadrupole differs from CAMB 1.6.6: ${quadrupole}")
+    endif()
+endmacro()
+
+macro(cli_ratio_grid_valid)
+    init_fixture_db()
+    write_ratio_grid()
+    set(external_args cmb --c-scalar --nonlinear-ratio ratio-grid.txt
+        --run missing-run --history instant --factor 1 --window 0.75
+        --k-min 0.001 --k-max 0.002 --db "${db}")
+    execute_process(COMMAND "${PARENT}" ${external_args}
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE ratio_rc ERROR_VARIABLE ratio_err)
+    if(NOT ratio_rc EQUAL 1 OR NOT ratio_err MATCHES "Cannot load requested checkpoint run")
+        message(FATAL_ERROR "Valid nonlinear ratio grid rejected: ${ratio_rc}\n${ratio_err}")
+    endif()
+endmacro()
+
+macro(cli_tensor_consistency)
+    set(tensor_consistency_args cmb --c-scalar --power-law --tensors --alens 0
+        --k-min 0.001 --k-max 0.002 --k-nodes 5 --lmax 4 --lens-lmax 10
+        --points --primordial-r 0.125 --primordial-ns 1.015625)
+    run("\"primordial_model\":\"power-law\"" ${tensor_consistency_args})
+    set(consistency_spectra "${last_output}")
+    # CAMB gives exactly representable defaults at this r and ns.
+    run("\"primordial_model\":\"power-law\"" ${tensor_consistency_args}
+        --primordial-nt -0.01513671875 --primordial-ntrun 0.00048828125)
+    if(NOT last_output STREQUAL consistency_spectra)
+        message(FATAL_ERROR "Tensor inflationary consistency defaults differ from CAMB")
+    endif()
+endmacro()
+
+macro(cli_ratio_grid_lensing)
+    write_ratio_grid()
+    set(power_args cmb --c-scalar --power-law --k-min 0.001 --k-max 0.002
+        --k-nodes 5 --lmax 4 --lens-lmax 10 --points --tensors
+        --primordial-at 2.1e-11 --db database/unused.sqlite3)
+    run("\"primordial_model\":\"power-law\"" ${power_args})
+    string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":3,[^}]+}" linear_row "${last_output}")
+    string(JSON linear_phi GET "${linear_row}" phi_phi)
+    run("\"lensing_model\":\"external-ratio\"" ${power_args} --nonlinear-ratio ratio-grid.txt)
+    string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":3,[^}]+}" external_row "${last_output}")
+    string(JSON external_phi GET "${external_row}" phi_phi)
+    if(NOT external_phi GREATER linear_phi OR EXISTS "${ROOT}/database/unused.sqlite3")
+        message(FATAL_ERROR "Standalone power-law projection did not apply the grid or created a database")
+    endif()
+endmacro()
+
+macro(cli_cmb_scalar_curvature)
+    file(WRITE "${ROOT}/curved-ratio-grid.txt" "2 2\n0.000001 0.01\n0 2 2\n10 1 1\n")
+    foreach(omk IN ITEMS 0.05 -0.05)
+        set(curved_args cmb --c-scalar --power-law --omk "${omk}"
+            --k-min 0.00001 --k-max 0.001 --k-nodes 9 --lmax 3 --lens-lmax 5 --points)
+        run("\"event\":\"cmb_c_scalar\"" ${curved_args})
+        string(REGEX MATCH "\\{\"event\":\"cmb_c_scalar\",[^}]+}" metadata "${last_output}")
+        string(JSON reported_omk GET "${metadata}" omk)
+        string(JSON mode_count GET "${metadata}" k_nodes)
+        string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":3,[^}]+}" row "${last_output}")
+        foreach(spectrum IN ITEMS tt ee phi_phi)
+            string(JSON value GET "${row}" "${spectrum}")
+            if(NOT value GREATER 0)
+                message(FATAL_ERROR "Expected positive ${spectrum} at ell=3 for omk=${omk}")
+            endif()
+        endforeach()
+        if(NOT reported_omk EQUAL omk OR
+           (omk GREATER 0 AND NOT mode_count EQUAL 9) OR
+           (omk LESS 0 AND NOT mode_count GREATER 9))
+            message(FATAL_ERROR "Unexpected curved projection metadata: ${metadata}")
+        endif()
+        string(JSON linear_phi GET "${row}" phi_phi)
+        run("\"lensing_model\":\"external-ratio\"" ${curved_args}
+            --nonlinear-ratio curved-ratio-grid.txt)
+        string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":3,[^}]+}" row "${last_output}")
+        string(JSON external_phi GET "${row}" phi_phi)
+        if(NOT external_phi GREATER linear_phi)
+            message(FATAL_ERROR "External growth ratio did not increase lensing power for omk=${omk}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_cmb_scalar_curved_halofit)
+    # This finite k band exercises 100 consecutive closed eigenmodes.
+    set(closed_args cmb --c-scalar --power-law --omk -0.05 --sum-mnu 0
+        --k-min 0.001 --k-max 0.006 --lmax 3 --lens-lmax 5 --points)
+    run("\"lensing_model\":\"linear\"" ${closed_args})
+    check_lensing_power(3 1.744e-9 1.746e-9)
+    run("\"lensing_model\":\"halofit-takahashi\"" ${closed_args}
+        --halofit-model takahashi)
+    check_lensing_power(3 1.734e-9 1.737e-9)
+    # Start below the physical open-mode floor. CAMB gives 7.67678e-9 at L=2.
+    run("\"lensing_model\":\"halofit-mead2020\"" cmb --c-scalar --power-law
+        --omk 0.05 --sum-mnu 0 --halofit-model mead2020 --k-min 0.00001
+        --k-max 0.35 --k-nodes 49 --lmax 3 --lens-lmax 5 --points)
+    check_lensing_power(2 7.52e-9 7.83e-9)
+endmacro()
+
+macro(cli_cmb_tensor_curvature)
+    foreach(omk IN ITEMS 0.05 -0.05)
+        run("\"unlensed_tensors\":true" cmb --c-scalar --power-law --omk "${omk}"
+            --tensors --primordial-r 0.1 --sum-mnu 0 --alens 0
+            --k-min 0.00001 --k-max 0.004 --k-nodes 49 --lmax 3 --lens-lmax 5 --points)
+        string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":2,[^}]+}" row "${last_output}")
+        string(JSON bb GET "${row}" bb)
+        # CAMB 1.6.6 gives 0.00164740 and 0.00165157 microkelvin squared.
+        if(bb LESS 0.001615 OR bb GREATER 0.001685)
+            message(FATAL_ERROR "Unexpected curved tensor BB quadrupole for omk=${omk}: ${bb}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_ratio_grid_matter)
+    write_ratio_grid()
+    run("\"event\":\"cmb_matter_power\"" cmb --matter-power 0 --power-law
+        --nonlinear-ratio ratio-grid.txt --k-min 0.001 --k-max 0.002 --k-nodes 3)
+    string(REGEX MATCH "\\{[^}]+}" external_matter "${last_output}")
+    string(JSON matter_ratio GET "${external_matter}" external_amplitude_ratio)
+    string(JSON matter_linear GET "${external_matter}" gr_linear_mpc3)
+    string(JSON matter_external GET "${external_matter}" gr_external_mpc3)
+    if(NOT matter_ratio EQUAL 2 OR NOT matter_external GREATER matter_linear)
+        message(FATAL_ERROR "External CAMB ratio did not correct matter power")
+    endif()
+endmacro()
+
+macro(cli_ratio_grid_invalid)
+    init_fixture_db()
+    write_ratio_grid()
+    set(external_args cmb --c-scalar --nonlinear-ratio ratio-grid.txt
+        --run missing-run --history instant --factor 1 --window 0.75
+        --k-min 0.001 --k-max 0.002 --db "${db}")
+    file(APPEND "${ROOT}/ratio-grid.txt" "extra\n")
+    execute_process(COMMAND "${PARENT}" ${external_args}
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE ratio_rc ERROR_VARIABLE ratio_err)
+    if(NOT ratio_rc EQUAL 1 OR NOT ratio_err MATCHES "Invalid external nonlinear ratio grid")
+        message(FATAL_ERROR "Malformed nonlinear ratio grid accepted: ${ratio_rc}\n${ratio_err}")
+    endif()
+endmacro()
+
+macro(cli_matter_second_order)
+    run("\"event\":\"cmb_matter_power\"" cmb --matter-power 20 --power-law --second-order --sigma8
+        --k-min 0.0001 --k-max 0.03 --k-nodes 7 --sum-mnu 0 --db database/unused.sqlite3)
+    string(REGEX MATCHALL "\\{[^}]+}" matter_rows "${last_output}")
+    list(LENGTH matter_rows matter_count)
+    if(NOT matter_count EQUAL 8 OR EXISTS "${ROOT}/database/unused.sqlite3")
+        message(FATAL_ERROR "Standalone matter power returned the wrong grid or created a database")
+    endif()
+    list(GET matter_rows 0 matter_first)
+    list(GET matter_rows 6 matter_last)
+    list(GET matter_rows 7 sigma)
+    string(JSON radius GET "${sigma}" radius_mpc_over_h)
+    string(JSON rms GET "${sigma}" gr_sigma)
+    string(JSON nested GET "${sigma}" gr_nested_sigma)
+    string(JSON growth GET "${sigma}" gr_fsigma)
+    # Apply the same top-hat quadrature to the seven CAMB reference powers.
+    if(NOT radius EQUAL 8 OR rms LESS 0.01136 OR rms GREATER 0.01140 OR
+       nested LESS 0.01461 OR nested GREATER 0.01466 OR
+       growth LESS 0.011339 OR growth GREATER 0.011342)
+        message(FATAL_ERROR "Finite-band sigma8 disagrees with the matched CAMB powers")
+    endif()
+    string(JSON first_linear GET "${matter_first}" gr_linear_mpc3)
+    string(JSON first_nonlinear GET "${matter_first}" gr_second_order_mpc3)
+    string(JSON last_linear GET "${matter_last}" gr_linear_mpc3)
+    string(JSON last_nonlinear GET "${matter_last}" gr_second_order_mpc3)
+    string(JSON last_velocity GET "${matter_last}" gr_velocity_ratio)
+    # CAMB 1.6.6 linear P(k=0.03 Mpc^-1, z=20) = 167.428796 Mpc^3.
+    if(NOT first_linear EQUAL first_nonlinear OR last_linear LESS 167.25 OR
+       last_linear GREATER 167.60 OR NOT last_nonlinear LESS last_linear OR
+       NOT last_velocity LESS 1)
+        message(FATAL_ERROR "Matter power or the second-order correction disagrees with the reference")
+    endif()
+    # CAMB 1.6.6 total matter x Newtonian CDM velocity on the seven-node band.
+    string(JSON last_density_velocity GET "${matter_last}" gr_density_velocity_mpc3)
+    if(last_density_velocity LESS 166.80 OR last_density_velocity GREATER 166.94)
+        message(FATAL_ERROR "Density-velocity cross power disagrees with CAMB 1.6.6")
+    endif()
+endmacro()
+
+macro(cli_matter_initial_cdm)
+    check_matter_initial(4.43 4.46 --scalar-initial cdm)
+endmacro()
+
+macro(cli_matter_initial_neutrino_velocity)
+    check_matter_initial(2.75 2.78 --scalar-initial neutrino-velocity)
+endmacro()
+
+macro(cli_matter_initial_vector)
+    check_matter_initial(178.2 178.8 --initial-vector -1,0.2,-0.1,0.03,0.01)
+endmacro()
+
+macro(cli_cmb_initial_cdm)
+    run("\"event\":\"cmb_point\"" cmb --c-scalar --power-law --scalar-initial cdm
+        --k-min 0.001 --k-max 0.002 --k-nodes 5 --lmax 4 --lens-lmax 10 --points)
+endmacro()
+
+macro(cli_cmb_source_windows)
+    # CAMB 1.6.6 density-only counts and lensing potential over the same finite band.
+    run("\"event\":\"cmb_source_window\"" cmb --source-windows --power-law
+        --initial-vector -1,0.2,-0.1,0.03,0.01 --tau 0 --sum-mnu 0
+        --counts-z 0.5 --counts-sigma 0.15 --counts-bias 1.5 --lensing-z 1
+        --lensing-sigma 0.2 --k-min 0.001 --k-max 0.002 --k-nodes 33 --lmax 2)
+    string(JSON counts GET "${last_output}" gr counts_counts)
+    string(JSON potential GET "${last_output}" gr potential_potential)
+    string(JSON cross GET "${last_output}" gr counts_potential)
+    if(counts LESS 3.84e-6 OR counts GREATER 3.89e-6 OR
+       potential LESS 6.00e-10 OR potential GREATER 6.08e-10 OR
+       cross LESS 4.70e-8 OR cross GREATER 4.76e-8)
+        message(FATAL_ERROR "Mixed source-window spectra disagree with CAMB 1.6.6")
+    endif()
+endmacro()
+
+macro(cli_cmb_21cm)
+    run("\"event\":\"cmb_21cm\"" cmb --21cm --line-reionization --power-law
+        --scalar-initial cdm --reionization-exp --tau 0.054 --sum-mnu 0
+        --line-z 39 --line-sigma-a 0.001 --k-min 0.001 --k-max 0.002 --k-nodes 5 --lmax 2)
+endmacro()
+
+macro(cli_matter_growth_today)
+    run("\"event\":\"cmb_matter_sigma\"" cmb --matter-power 0 --power-law --sigma8
+        --k-min 0.0001 --k-max 0.03 --k-nodes 7 --sum-mnu 0)
+    string(REGEX MATCHALL "\\{[^}]+}" today_rows "${last_output}")
+    list(GET today_rows 7 today_growth)
+    string(JSON growth_today GET "${today_growth}" gr_fsigma)
+    # Matched CAMB cross covariance / sigma = 0.09847661784726511.
+    if(growth_today LESS 0.09846 OR growth_today GREATER 0.09849)
+        message(FATAL_ERROR "Finite-band f sigma8 today disagrees with CAMB 1.6.6")
+    endif()
+endmacro()
+
+macro(cli_matter_growth_massive)
+    run("\"event\":\"cmb_matter_sigma\"" cmb --matter-power 20 --power-law --sigma8
+        --k-min 0.0001 --k-max 0.2 --k-nodes 33 --sum-mnu 0.06)
+    string(REGEX MATCHALL "\\{[^}]+}" massive_rows "${last_output}")
+    list(GET massive_rows 33 massive_growth)
+    string(JSON growth_massive GET "${massive_growth}" gr_fsigma)
+    # CAMB 1.6.6 with one thermal massive eigenstate on the matched band.
+    if(growth_massive LESS 0.04555 OR growth_massive GREATER 0.04562)
+        message(FATAL_ERROR "Massive-neutrino growth disagrees with CAMB 1.6.6")
+    endif()
+endmacro()
+
+macro(cli_matter_halofit)
+    run("\"event\":\"cmb_matter_power\"" cmb --matter-power 0 --power-law --halofit
+        --sum-mnu 0 --k-min 0.001 --k-max 1 --k-nodes 49)
+    string(REGEX MATCHALL "\\{[^}]+}" halofit_rows "${last_output}")
+    list(GET halofit_rows 48 halofit_last)
+    string(JSON halofit_power GET "${halofit_last}" gr_halofit_mpc3)
+    # CAMB 1.6.6 Takahashi P_NL(k=1 Mpc^-1, z=0) = 888.43192536 Mpc^3.
+    if(halofit_power LESS 875 OR halofit_power GREATER 902)
+        message(FATAL_ERROR "Matter Halofit disagrees with CAMB 1.6.6")
+    endif()
+endmacro()
+
+macro(cli_matter_curvature)
+    foreach(omk IN ITEMS 0.05 -0.05)
+        run("\"event\":\"cmb_matter_power\"" cmb --matter-power 2 --power-law
+            --omk "${omk}" --sum-mnu 0 --k-min 0.001 --k-max 0.003 --k-nodes 5
+            --sigma-r 150)
+        string(REGEX MATCH "\\{\"event\":\"cmb_matter_power\",[^}]+}" row "${last_output}")
+        string(JSON reported_omk GET "${row}" omk)
+        string(JSON pk GET "${row}" gr_linear_mpc3)
+        string(JSON k GET "${row}" k_mpc_inv)
+        if(NOT reported_omk EQUAL omk)
+            message(FATAL_ERROR "Incorrect curvature in matter power row: ${row}")
+        endif()
+        if(omk LESS 0)
+            string(REGEX MATCH "\\{\"event\":\"cmb_matter_sigma\",[^}]+}" sigma "${last_output}")
+            string(JSON rms GET "${sigma}" gr_sigma)
+            string(JSON growth GET "${sigma}" gr_fsigma)
+            # CAMB 1.6.6 powers integrated over the same 40 eigenmodes.
+            if(rms LESS 0.0016347 OR rms GREATER 0.0016352 OR
+               growth LESS 0.0016090 OR growth GREATER 0.0016099)
+                message(FATAL_ERROR "Unexpected closed matter variance: ${sigma}")
+            endif()
+        endif()
+        # CAMB 1.6.6 gives 3020.53 at open k=0.001 and about 3296 at closed nu=20.
+        if((omk GREATER 0 AND (NOT k EQUAL 0.001 OR pk LESS 3017 OR pk GREATER 3024)) OR
+           (omk LESS 0 AND (k LESS 0.00100417 OR k GREATER 0.00100419 OR pk LESS 3292 OR pk GREATER 3300)))
+            message(FATAL_ERROR "Curved matter power disagrees with CAMB: ${row}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_halofit_smith)
+    check_halofit_model(smith 817 822)
+endmacro()
+
+macro(cli_halofit_bird)
+    check_halofit_model(bird 823 828)
+endmacro()
+
+macro(cli_halofit_peacock)
+    check_halofit_model(peacock 832 838)
+endmacro()
+
+macro(cli_halofit_takahashi_cutoff)
+    check_halofit_model(takahashi 90 91 --halofit-min-kh 2)
+endmacro()
+
+macro(cli_halofit_casarini)
+    # CAMB 1.6.6 gives 910.38 Mpc^3 for this evolving dark-energy case.
+    check_halofit_model(casarini 884 938 --w0 -1.2 --wa 0.4)
+endmacro()
+
+macro(cli_halofit_mead2020)
+    # CAMB 1.6.6 Mead 2020 gives 843.49 Mpc^3 at k=1.
+    check_halofit_model(mead2020 835 852)
+endmacro()
+
+macro(cli_halofit_mead2020_feedback)
+    # CAMB gives 753.33 Mpc^3 at k=1 with the AGN temperature set to 10^8 K.
+    check_halofit_model(mead2020-feedback 749 758 --hmcode-log-agn-temperature 8)
+endmacro()
+
+macro(cli_halofit_mead2015)
+    # CAMB gives 770.74 Mpc^3 at k=1.
+    check_halofit_model(mead2015 766 775 --hmcode-a-baryon 2.7 --hmcode-eta-baryon 0.7)
+endmacro()
+
+macro(cli_halofit_mead2016)
+    # CAMB gives 783.73 Mpc^3 at k=1.
+    check_halofit_model(mead2016 779 789 --hmcode-a-baryon 2.7 --hmcode-eta-baryon 0.7)
+endmacro()
+
+macro(cli_curved_matter_second_order)
+    foreach(omk IN ITEMS 0.05 -0.05)
+        run("\"gr_second_order_mpc3\"" cmb --matter-power 20 --power-law --omk "${omk}"
+            --second-order --sum-mnu 0 --k-min 0.0001 --k-max 0.006 --k-nodes 9)
+        string(REGEX MATCHALL "\\{[^}]+}" rows "${last_output}")
+        list(GET rows -1 row)
+        string(JSON linear GET "${row}" gr_linear_mpc3)
+        string(JSON corrected GET "${row}" gr_second_order_mpc3)
+        string(JSON velocity GET "${row}" gr_velocity_ratio)
+        if(NOT corrected LESS linear OR NOT velocity LESS 1 OR velocity LESS 0.99999)
+            message(FATAL_ERROR "Unexpected curved Newtonian correction: ${row}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_lensing_mead2020)
+    # Raw CAMB 1.6.6 C_L^phi phi with NonLinear_lens and Mead 2020.
+    # The fiducial cosmology uses H0=67.4, ombh2=.0224, omch2=.120, and mnu=0.
+    run("\"lensing_model\":\"halofit-mead2020\"" cmb --c-scalar --power-law
+        --halofit-model mead2020 --sum-mnu 0 --k-min 0.0001 --k-max 0.35
+        --k-nodes 49 --lmax 30 --lens-lmax 40 --points)
+    # CAMB reference values are 5.5552323e-11 and 1.0172016e-12.
+    check_lensing_power(10 5.549e-11 5.561e-11)
+    check_lensing_power(30 1.0161e-12 1.0183e-12)
+endmacro()
+
+macro(cli_lensing_mead2016)
+    # Mead 2016 with A_baryon=2.7 and eta_baryon=0.7 gives 1.01593187e-12.
+    run("\"lensing_model\":\"halofit-mead2016\"" cmb --c-scalar --power-law
+        --halofit-model mead2016 --hmcode-a-baryon 2.7 --hmcode-eta-baryon 0.7
+        --sum-mnu 0 --k-min 0.0001 --k-max 0.35 --k-nodes 49
+        --lmax 30 --lens-lmax 40 --points)
+    check_lensing_power(30 1.0138e-12 1.0181e-12)
+endmacro()
+
+macro(cli_lensing_disabled)
+    run("\"alens\":0.0" cmb --c-scalar --power-law --alens 0
+        --sum-mnu 0 --k-min 0.001 --k-max 0.15 --k-nodes 5
+        --lmax 4 --lens-lmax 10 --points)
+    check_lensing_power(4 0 0)
+endmacro()
+
+macro(cli_matter_mead2020_massive)
+    # CAMB 1.6.6 gives 17.35044 Mpc^3 at z=3, k=1 with sum m_nu=0.06 eV.
+    run("\"nonlinear_model\":\"halofit-mead2020\"" cmb --matter-power 3
+        --power-law --halofit-model mead2020 --sum-mnu 0.06
+        --k-min 0.001 --k-max 1 --k-nodes 49)
+    string(REGEX MATCHALL "\\{[^}]+}" hmcode_rows "${last_output}")
+    list(GET hmcode_rows 48 hmcode_last)
+    string(JSON hmcode_power GET "${hmcode_last}" gr_halofit_mpc3)
+    if(hmcode_power LESS 16.83 OR hmcode_power GREATER 17.87)
+        message(FATAL_ERROR "Mead 2020 disagrees with CAMB at z=3, k=1: ${hmcode_power}")
+    endif()
+endmacro()
+
+macro(cli_checkpoint_run)
+    # Start a named checkpoint run against a fresh database.
+    set(db "database/run.sqlite3")
+    set(ENV{TASK_TIMEOUT} 1801)
+    run("checkpoint_commit" run --db "${db}" --run cli-test --workers 1)
+    if(NOT last_output MATCHES "\"watchdog_seconds\":1801")
+        message(FATAL_ERROR "TASK_TIMEOUT override was not applied")
+    endif()
+    run("checkpoint_status" checkpoint-production --db "${db}" --run cli-test-background --family background --status)
+    string(JSON background_completed GET "${last_output}" completed)
+    if(background_completed LESS 1)
+        message(FATAL_ERROR "Named production run committed no tasks")
+    endif()
+endmacro()
+
+macro(cli_study_plan_removed)
+    init_fixture_db()
+    execute_process(COMMAND "${PARENT}" study-plan --db "${db}"
+        WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE removed_study_rc)
+    if(NOT removed_study_rc EQUAL 2)
+        message(FATAL_ERROR "Removed study command is still available")
+    endif()
+endmacro()
+
+if(NOT CASE MATCHES "^[a-z0-9_]+$" OR NOT COMMAND "cli_${CASE}")
+    message(FATAL_ERROR "Unknown CLI test case: ${CASE}")
+endif()
+
+# Isolated fixture. All generated files live in the build tree.
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef token)
+set(ROOT "${ROOT}/${CASE} layout ${token}")
+if(EXISTS "${ROOT}")
+    message(FATAL_ERROR "Fixture directory collision")
+endif()
+# Stage the actual installed layout. Keep fixture databases under database/,
+# never in the source tree or the operator's research database directory.
+file(MAKE_DIRECTORY "${ROOT}/bin" "${ROOT}/database" "${ROOT}/obj/planck_data")
+file(COPY "${PARENT}" "${WORKER}" DESTINATION "${ROOT}/bin")
+get_filename_component(parent_name "${PARENT}" NAME)
+get_filename_component(worker_name "${WORKER}" NAME)
+set(PARENT "${ROOT}/bin/${parent_name}")
+set(WORKER "${ROOT}/bin/${worker_name}")
+set(db "database/fixture.sqlite3")
+cmake_language(CALL "cli_${CASE}")
+file(REMOVE_RECURSE "${ROOT}")

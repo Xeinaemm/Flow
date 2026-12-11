@@ -1,0 +1,781 @@
+#include <equations.h>
+#include <float.h>
+#include <late_model.h>
+#include <math.h>
+#include <string.h>
+
+struct cosmomc_angle_context {
+  const late_cosmology_t *cosmology;
+  double omk, w0, wa;
+};
+
+static int between(double x, double lo, double hi)
+{
+  return isfinite(x) && x >= lo && x <= hi;
+}
+
+static double critical100(void)
+{
+  double hubble = accepted_constants.units.hubble_100_km_s_mpc /
+		  accepted_constants.megaparsec_km;
+
+  return equation_critical_density_si(hubble,
+				      accepted_constants.late.gravitation_si);
+}
+
+static double photon(double T)
+{
+  double C = accepted_constants.late.light_km_s *
+	     accepted_constants.units.meters_per_km;
+  return accepted_constants.cosmology.stefan_boltzmann_prefactor *
+	 pow(accepted_constants.late.boltzmann_j_k * T,
+	     accepted_constants.cosmology.blackbody_energy_temperature_power) /
+	 (pow(accepted_constants.late.hbar_j_s, 3) * pow(C, 5)) / critical100();
+}
+
+static void massive(const late_model_t *m, double a, double *r, double *p)
+{
+  *r = 0.;
+  *p = 0.;
+  if (m->mass_ratio == 0.)
+    return;
+  double y = m->mass_ratio * a, energy = 0., pressure = 0.;
+  for (size_t i = 0; i < NEUTRINO_NODES; ++i) {
+    double q = m->q[i], e = sqrt(q * q + y * y);
+    energy += m->weight[i] * e;
+    pressure += m->weight[i] * q * q / e;
+  }
+  *r = m->nu_scale * energy;
+  *p = m->nu_scale * pressure / 3.;
+}
+
+int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
+			   double w0, double wa, late_model_t *m)
+{
+  if (!c || size != sizeof *c || !isfinite(omk) || !isfinite(w0) ||
+      !isfinite(wa) || !(w0 + wa <= 0.) || !between(c->hubble, .01, 1000.) ||
+      !between(c->omega_b, 0., 100.) || !between(c->omega_c, 0., 100.) ||
+      !between(c->temperature, .1, 100.) || !between(c->neff, 0., 10.) ||
+      !between(c->sum_mnu, 0., 10.) || (c->sum_mnu > 0. && c->neff < 1.))
+    return 1;
+  memset(m, 0, sizeof *m);
+  m->c = *c;
+  m->w0 = w0;
+  m->wa = wa;
+  m->omega_m = c->omega_b + c->omega_c;
+  double tr = pow(accepted_constants.cosmology.neutrino_temp_ratio_4_11,
+		  1. / 3.),
+	 fnu = equation_neutrino_photon_density_ratio(),
+	 i3 = accepted_constants.cosmology.neutrino_entropy_integral_i3;
+  m->s.omega_gamma = photon(c->temperature);
+  m->s.neutrino_temperature_ev = accepted_constants.late.boltzmann_j_k *
+				 c->temperature * tr /
+				 accepted_constants.late.electronvolt_j;
+  m->s.omega_nu_massless =
+      m->s.omega_gamma * fnu * (c->neff - (c->sum_mnu > 0. ? 1. : 0.));
+  m->s.hydrogen_density_factor_m3 =
+      critical100() * c->omega_b / accepted_constants.late.proton_mass_kg;
+  if (c->sum_mnu > 0.) {
+    /* Segment the origin and exponential tail. Distribution per
+	 * thermal species is q^2/(exp(q)+1); omit tail q>50 (negligible
+	 * here). */
+    size_t k = 0;
+    m->mass_ratio = c->sum_mnu / m->s.neutrino_temperature_ev;
+    m->nu_scale = m->s.omega_gamma * fnu / i3;
+    for (size_t j = 0; j < NEUTRINO_SEGMENTS; ++j) {
+      double mid = .5 * (policy_constants.quadrature.neutrino_edges[j] +
+			 policy_constants.quadrature.neutrino_edges[j + 1]),
+	     half = .5 * (policy_constants.quadrature.neutrino_edges[j + 1] -
+			  policy_constants.quadrature.neutrino_edges[j]);
+      for (size_t i = 0; i < GAUSS_HALF_NODES; ++i)
+	for (int sign = -1; sign <= 1; sign += 2) {
+	  double q =
+	      mid + sign * half * policy_constants.quadrature.gauss_nodes[i];
+	  m->q[k] = q;
+	  m->weight[k] = half * policy_constants.quadrature.gauss_weights[i] *
+			 q * q / (exp(q) + 1.);
+	  ++k;
+	}
+    }
+    double p;
+    massive(m, 1., &m->s.omega_nu_massive_today, &p);
+  }
+  double h = c->hubble / accepted_constants.units.hubble_100_km_s_mpc,
+	 used = m->s.omega_gamma + m->s.omega_nu_massless +
+		m->s.omega_nu_massive_today + m->omega_m;
+  m->omega_curvature = h * h * omk;
+  m->s.omega_lambda = h * h - used - m->omega_curvature;
+  if (!isfinite(m->s.omega_lambda))
+    return 1;
+  if (omk == 0. && m->s.omega_lambda < 0.) {
+    if (m->s.omega_lambda < -32. * DBL_EPSILON * h * h)
+      return 1;
+    m->s.omega_lambda = 0.;
+  }
+  return 0;
+}
+
+int late_model_init(const late_cosmology_t *c, size_t size, late_model_t *m)
+{
+  return late_model_init_curved(c, size, 0., -1., 0., m);
+}
+
+/** Return a^4 times the dark-energy density in critical-density units. */
+static double scaled_dark_energy(const late_model_t *model, double a)
+{
+  if (model->w0 == -1. && model->wa == 0.)
+    return model->s.omega_lambda * (a * a) * (a * a);
+  if (model->s.omega_lambda == 0. || a == 0.)
+    return 0.;
+  return model->s.omega_lambda *
+	 equation_cpl_density_scaled_a4(a, model->w0, model->wa);
+}
+
+/* Q=a^4(H/100)^2, with no division by tiny scale factors. */
+static double Q(const late_model_t *m, double a, double *nu, double *pnu)
+{
+  double r, p;
+  massive(m, a, &r, &p);
+  *nu = r + m->s.omega_nu_massless;
+  *pnu = p + m->s.omega_nu_massless / 3.;
+  return m->s.omega_gamma + *nu + m->omega_m * a + m->omega_curvature * a * a +
+	 scaled_dark_energy(m, a);
+}
+double late_hubble_s(const late_model_t *model, double a)
+{
+  double r, p;
+  double hubble = accepted_constants.units.hubble_100_km_s_mpc *
+		  sqrt(Q(model, a, &r, &p)) / (a * a);
+
+  return equation_hubble_per_second(hubble);
+}
+
+static double sound(const late_model_t *m, double a)
+{
+  return 1. /
+	 sqrt(3. *
+	      (1. + accepted_constants.cosmology.baryon_photon_sound_factor *
+			m->c.omega_b * a / m->s.omega_gamma));
+}
+
+static double deta(const late_model_t *m, double a)
+{
+  double r, p;
+  return (accepted_constants.late.light_km_s /
+	  accepted_constants.units.hubble_100_km_s_mpc) /
+	 sqrt(Q(m, a, &r, &p));
+}
+
+int late_axis_invalid(const double *a, size_t n)
+{
+  if (!a || n < 2 || n > LATE_BG_MAX_NODES || a[n - 1] != 1.)
+    return 1;
+  for (size_t i = 0; i < n; ++i)
+    if (!between(a[i], policy_constants.late_grid.minimum_scale_factor, 1.) ||
+	(i && a[i] <= a[i - 1]))
+      return 1;
+  return 0;
+}
+
+/* Integrate eta, ct and sound horizon from zero. Subdivide broad cells
+ * deterministically in scale factor to resolve radiation/matter transitions. */
+static void integrate_background(const late_model_t *m, double lo, double hi,
+				 double baryon_loading, double v[3])
+{
+  while (lo < hi) {
+    double end =
+	lo == 0. ? fmin(hi, policy_constants.late_grid.minimum_scale_factor)
+		 : fmin(hi, lo * policy_constants.late_grid.maximum_cell_ratio);
+    if (end <= lo)
+      end = hi;
+    double mid = .5 * (lo + end), half = .5 * (end - lo);
+    for (size_t j = 0; j < GAUSS_HALF_NODES; ++j)
+      for (int sign = -1; sign <= 1; sign += 2) {
+	double a = mid +
+		   sign * half * policy_constants.quadrature.gauss_nodes[j],
+	       d = half * policy_constants.quadrature.gauss_weights[j] *
+		   deta(m, a);
+	v[0] += d;
+	v[1] += a * d;
+	v[2] += d / sqrt(3. * (1. + baryon_loading * a));
+      }
+    lo = end;
+  }
+}
+
+int late_abi(void) { return LATE_ABI; }
+
+int late_from_transfer(const cosmology_t *c, size_t size, late_cosmology_t *out,
+		       size_t outsize)
+{
+  if (!c || size != sizeof *c || !out || outsize != sizeof *out ||
+      c->curvature != 0.)
+    return 1;
+  late_cosmology_t v = {
+      c->hubble,      c->baryon_density,  c->dark_matter_density,
+      c->temperature, c->neutrino_number, c->neutrino_mass};
+  late_model_t m;
+  if (late_model_init(&v, sizeof v, &m))
+    return 1;
+  *out = v;
+  return 0;
+}
+
+/** Convert radial separation to the physical transverse distance at a. */
+static double angular_distance(double hubble, double omk, double a, double chi)
+{
+  double inverse_radius =
+      hubble * sqrt(fabs(omk)) / accepted_constants.late.light_km_s;
+  double x = inverse_radius * chi;
+  double geometry = x == 0. ? 1. : (omk > 0. ? sinh(x) : sin(x)) / x;
+
+  return a * chi * geometry;
+}
+
+static void interval(const late_model_t *m, double lo, double hi, double v[3])
+{
+  double loading = accepted_constants.cosmology.baryon_photon_sound_factor *
+		   m->c.omega_b / m->s.omega_gamma;
+  integrate_background(m, lo, hi, loading, v);
+}
+
+/** Convert light travel distance in Mpc to physical time in Gyr. */
+static double physical_time_gyr(double light_distance)
+{
+  return light_distance * accepted_constants.megaparsec_km /
+	 (accepted_constants.late.light_km_s *
+	  accepted_constants.late.seconds_per_gyr);
+}
+
+int camb_cosmomc_theta(const late_cosmology_t *cosmology, double omk, double w0,
+		       double wa, double *theta)
+{
+  late_model_t model;
+  double horizon[3] = {0.}, radial[3] = {0.};
+  const double approximate_baryon_loading = 3.e4;
+  const double sound_integral_start = 1.e-8;
+
+  if (!theta ||
+      late_model_init_curved(cosmology, sizeof *cosmology, omk, w0, wa,
+			     &model) ||
+      !(cosmology->omega_b > 0.))
+    return 1;
+  /* Hu–Sugiyama decoupling fit used by CAMB 1.6.6 CosmomcTheta. */
+  double baryons = cosmology->omega_b;
+  double matter = model.omega_m + model.s.omega_nu_massive_today;
+  double g1 = .0783 * pow(baryons, -.238) / (1. + 39.5 * pow(baryons, .763));
+  double g2 = .560 / (1. + 21.1 * pow(baryons, 1.81));
+  double z =
+      1048. * (1. + .00124 * pow(baryons, -.738)) * (1. + g1 * pow(matter, g2));
+  double a = equation_scale_factor(z);
+  if (!(a > sound_integral_start && a <= 1.))
+    return 1;
+  integrate_background(&model, sound_integral_start, a,
+		       approximate_baryon_loading * baryons, horizon);
+  interval(&model, a, 1., radial);
+  double distance = angular_distance(cosmology->hubble, omk, 1., radial[0]);
+  if (!(distance > 0.) || !isfinite(distance) || !(horizon[2] > 0.) ||
+      !isfinite(horizon[2]))
+    return 1;
+  *theta = horizon[2] / distance;
+  return 0;
+}
+
+int camb_hubble_from_angle(int (*evaluate)(const void *, double, double *),
+			   const void *context, double theta, double *hubble)
+{
+  const double hubble_tolerance = 1.e-7;
+  const double angle_tolerance = 1.e-13;
+  double lower = 10., upper = 100., low_theta, high_theta;
+
+  if (!hubble || !(theta > 0.) || !isfinite(theta))
+    return 1;
+  if (evaluate(context, upper, &high_theta))
+    return 1;
+  if (evaluate(context, lower, &low_theta)) {
+    /* Locate the first permitted expansion model within the same bracket. */
+    double invalid = lower;
+    lower = upper;
+    low_theta = high_theta;
+    while (lower - invalid > hubble_tolerance) {
+      double midpoint = .5 * (invalid + lower);
+      double angle;
+
+      if (evaluate(context, midpoint, &angle)) {
+	invalid = midpoint;
+      } else {
+	lower = midpoint;
+	low_theta = angle;
+	if (theta >= fmin(low_theta, high_theta) &&
+	    theta <= fmax(low_theta, high_theta))
+	  break;
+      }
+    }
+  }
+  if (theta < fmin(low_theta, high_theta) ||
+      theta > fmax(low_theta, high_theta))
+    return 1;
+  int increasing = high_theta > low_theta;
+  for (size_t step = 0; upper - lower > hubble_tolerance; ++step) {
+    double midpoint = .5 * (lower + upper);
+    double angle;
+
+    /* Alternate interpolation with bisection to guarantee contraction. */
+    if (step % 2 == 0 && high_theta != low_theta)
+      midpoint = lower + (upper - lower) *
+			     ((theta - low_theta) / (high_theta - low_theta));
+    if (evaluate(context, midpoint, &angle))
+      return 1;
+    if (fabs(angle - theta) <= angle_tolerance) {
+      *hubble = midpoint;
+      return 0;
+    }
+    if ((angle < theta) == increasing) {
+      lower = midpoint;
+      low_theta = angle;
+    } else {
+      upper = midpoint;
+      high_theta = angle;
+    }
+  }
+  *hubble = .5 * (lower + upper);
+  return 0;
+}
+
+/** Evaluate the fitting-formula angle at trial H0. */
+static int cosmomc_angle_at_hubble(const void *context, double hubble,
+				   double *angle)
+{
+  const struct cosmomc_angle_context *params = context;
+  late_cosmology_t trial = *params->cosmology;
+
+  trial.hubble = hubble;
+  return camb_cosmomc_theta(&trial, params->omk, params->w0, params->wa, angle);
+}
+
+int camb_hubble_from_cosmomc_theta(const late_cosmology_t *cosmology,
+				   double omk, double w0, double wa,
+				   double theta, double *hubble)
+{
+  if (!cosmology)
+    return 1;
+  const struct cosmomc_angle_context context = {cosmology, omk, w0, wa};
+
+  return camb_hubble_from_angle(cosmomc_angle_at_hubble, &context, theta,
+				hubble);
+}
+
+int camb_background_interval(const late_cosmology_t *cosmology, double omk,
+			     double w0, double wa, double observer_z,
+			     double source_z, camb_background_interval_t *out)
+{
+  const double minimum_separation_z = 1e-4;
+  late_model_t model;
+  double integrals[3] = {0.};
+
+  if (!out || !isfinite(observer_z) || !isfinite(source_z) || observer_z < 0. ||
+      source_z < 0. ||
+      late_model_init_curved(cosmology, sizeof *cosmology, omk, w0, wa, &model))
+    return 1;
+  double observer_a = equation_scale_factor(observer_z);
+  double source_a = equation_scale_factor(source_z);
+  if (fmin(observer_a, source_a) <
+      policy_constants.late_grid.minimum_scale_factor)
+    return 1;
+  double sign = observer_a >= source_a ? 1. : -1.;
+  interval(&model, fmin(source_a, observer_a), fmax(source_a, observer_a),
+	   integrals);
+  camb_background_interval_t result = {
+      .conformal_time_mpc = sign * integrals[0],
+      .elapsed_gyr = sign * physical_time_gyr(integrals[1]),
+      .angular_diameter_mpc =
+	  source_z >= observer_z + minimum_separation_z
+	      ? angular_distance(cosmology->hubble, omk, source_a, integrals[0])
+	      : 0.,
+  };
+  if (!isfinite(result.conformal_time_mpc) || !isfinite(result.elapsed_gyr) ||
+      !isfinite(result.angular_diameter_mpc))
+    return 1;
+  *out = result;
+  return 0;
+}
+
+int camb_angular_diameter_distance_between(const late_cosmology_t *cosmology,
+					   double omk, double w0, double wa,
+					   double observer_z, double source_z,
+					   double *distance)
+{
+  camb_background_interval_t result;
+  if (!distance || camb_background_interval(cosmology, omk, w0, wa, observer_z,
+					    source_z, &result))
+    return 1;
+  *distance = result.angular_diameter_mpc;
+  return 0;
+}
+
+int camb_background_distances(const late_cosmology_t *cosmology, double omk,
+			      double w0, double wa, double z,
+			      camb_background_distances_t *out)
+{
+  late_model_t model;
+  double integrals[3] = {0.};
+
+  if (!out || !isfinite(z) || z < 0. ||
+      late_model_init_curved(cosmology, sizeof *cosmology, omk, w0, wa, &model))
+    return 1;
+  double a = equation_scale_factor(z);
+  if (a < policy_constants.late_grid.minimum_scale_factor)
+    return 1;
+  interval(&model, a, 1., integrals);
+  double conformal[3] = {0.};
+  interval(&model, 0., a, conformal);
+  double hubble_distance = a * a * deta(&model, a);
+  double transverse =
+      angular_distance(cosmology->hubble, omk, 1., integrals[0]);
+  camb_background_distances_t result = {
+      .hubble_km_s_mpc = accepted_constants.late.light_km_s / hubble_distance,
+      .radial_mpc = integrals[0],
+      .transverse_mpc = transverse,
+      .angular_diameter_mpc = a * transverse,
+      .luminosity_mpc = transverse / a,
+      .bao_volume_mpc = cbrt(z * hubble_distance * transverse * transverse),
+      .conformal_time_mpc = conformal[0],
+      .age_gyr = physical_time_gyr(conformal[1]),
+      .sound_horizon_mpc = conformal[2],
+  };
+  if (!(result.hubble_km_s_mpc > 0.) || !isfinite(result.hubble_km_s_mpc) ||
+      !isfinite(result.radial_mpc) || !isfinite(result.luminosity_mpc) ||
+      !isfinite(result.bao_volume_mpc) ||
+      !isfinite(result.conformal_time_mpc) || !isfinite(result.age_gyr) ||
+      !isfinite(result.sound_horizon_mpc))
+    return 1;
+  *out = result;
+  return 0;
+}
+
+int camb_redshift_at_conformal_time(const late_cosmology_t *cosmology,
+				    double omk, double w0, double wa,
+				    double eta, double *redshift)
+{
+  late_model_t model;
+  double lower = policy_constants.late_grid.minimum_scale_factor, upper = 1.;
+  double bounds[3] = {0.};
+
+  if (!redshift || !isfinite(eta) || eta <= 0. ||
+      late_model_init_curved(cosmology, sizeof *cosmology, omk, w0, wa, &model))
+    return 1;
+  interval(&model, 0., lower, bounds);
+  double lower_eta = bounds[0];
+  interval(&model, lower, upper, bounds);
+  double upper_eta = bounds[0];
+  if (!(eta >= lower_eta && eta <= upper_eta) || !isfinite(upper_eta))
+    return 1;
+  for (;;) {
+    if (eta == lower_eta) {
+      upper = lower;
+      break;
+    }
+    double midpoint = sqrt(lower * upper);
+    if (eta == upper_eta || midpoint <= lower || midpoint >= upper)
+      break;
+    double partial[3] = {lower_eta, 0., 0.};
+    interval(&model, lower, midpoint, partial);
+    if (!isfinite(partial[0]))
+      return 1;
+    if (partial[0] < eta) {
+      lower = midpoint;
+      lower_eta = partial[0];
+    } else {
+      upper = midpoint;
+      upper_eta = partial[0];
+    }
+  }
+  *redshift = equation_redshift(upper);
+  return 0;
+}
+
+int camb_matter_radiation_equality(const late_cosmology_t *cosmology,
+				   double omk, double w0, double wa,
+				   camb_matter_radiation_equality_t *out)
+{
+  late_model_t model;
+  double integrals[3] = {0.};
+
+  if (!out ||
+      late_model_init_curved(cosmology, sizeof *cosmology, omk, w0, wa,
+			     &model) ||
+      !(model.omega_m > 0.))
+    return 1;
+  /* CAMB counts all neutrino species at their relativistic densities. */
+  double radiation =
+      model.s.omega_gamma *
+      (1. + cosmology->neff * equation_neutrino_photon_density_ratio());
+  double a = radiation / model.omega_m;
+  if (!(a >= policy_constants.late_grid.minimum_scale_factor && a <= 1.))
+    return 1;
+  interval(&model, 0., a, integrals);
+  camb_matter_radiation_equality_t result = {
+      .redshift = equation_redshift(a),
+      .wavenumber_mpc_inv = 1. / (a * deta(&model, a)),
+      .conformal_time_mpc = integrals[0],
+      .sound_horizon_mpc = integrals[2],
+  };
+  if (!(result.wavenumber_mpc_inv > 0.) ||
+      !isfinite(result.wavenumber_mpc_inv) ||
+      !isfinite(result.conformal_time_mpc) ||
+      !isfinite(result.sound_horizon_mpc))
+    return 1;
+  *out = result;
+  return 0;
+}
+
+/** Evaluate observables with the initialized expansion model. */
+static int background(const late_cosmology_t *c, size_t size, const double *a,
+		      size_t n, late_summary_t *summary, size_t summarysize,
+		      late_point_t *out, size_t outsize, double w0, double wa,
+		      double omk)
+{
+  late_model_t m;
+  if (!summary || summarysize != sizeof *summary || !out ||
+      outsize != sizeof *out || late_axis_invalid(a, n) ||
+      late_model_init_curved(c, size, omk, w0, wa, &m))
+    return 1;
+  double v[3] = {0., 0., 0.}, lo = 0.;
+  for (size_t i = 0; i < n; ++i) {
+    double x = a[i], a2 = x * x, a4 = a2 * a2, r, p,
+	   hub = accepted_constants.units.hubble_100_km_s_mpc *
+		 sqrt(Q(&m, x, &r, &p)) / a2;
+    interval(&m, lo, x, v);
+    lo = x;
+    out[i] =
+	(late_point_t){x,
+		       hub,
+		       x * hub / accepted_constants.late.light_km_s,
+		       v[0],
+		       v[1] * accepted_constants.megaparsec_km /
+			   (accepted_constants.late.light_km_s *
+			    accepted_constants.late.seconds_per_gyr),
+		       v[2],
+		       0.,
+		       0.,
+		       m.s.omega_gamma / a4,
+		       m.c.omega_b / (a2 * x),
+		       m.c.omega_c / (a2 * x),
+		       r / a4,
+		       p / a4,
+		       w0 == -1. && wa == 0. ? m.s.omega_lambda
+					     : scaled_dark_energy(&m, x) / a4,
+		       sound(&m, x)};
+    if (!isfinite(hub) || !isfinite(v[0]) || !isfinite(v[1]) ||
+	!isfinite(v[2]) ||
+	(i && (v[0] <= out[i - 1].eta || out[i].age_gyr <= out[i - 1].age_gyr ||
+	       v[2] <= out[i - 1].sound_horizon)))
+      return 1;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    out[i].chi = out[n - 1].eta - out[i].eta;
+    out[i].angular_distance =
+	angular_distance(c->hubble, omk, a[i], out[i].chi);
+    if (!isfinite(out[i].angular_distance))
+      return 1;
+  }
+  *summary = m.s;
+  return 0;
+}
+
+int late_background(const late_cosmology_t *c, size_t size, const double *a,
+		    size_t n, late_summary_t *summary, size_t summarysize,
+		    late_point_t *out, size_t outsize)
+{
+  return background(c, size, a, n, summary, summarysize, out, outsize, -1., 0.,
+		    0.);
+}
+
+int camb_late_background_cpl(const late_cosmology_t *cosmology, double w0,
+			     double wa, const double *a, size_t count,
+			     late_summary_t *summary, late_point_t *out)
+{
+  return background(cosmology, sizeof *cosmology, a, count, summary,
+		    sizeof *summary, out, sizeof *out, w0, wa, 0.);
+}
+int camb_late_background_curved(const late_cosmology_t *cosmology, double omk,
+				double w0, double wa, const double *a,
+				size_t count, late_summary_t *summary,
+				late_point_t *out)
+{
+  return background(cosmology, sizeof *cosmology, a, count, summary,
+		    sizeof *summary, out, sizeof *out, w0, wa, omk);
+}
+
+int camb_late_thermodynamics_model(const late_model_t *model, double Y,
+				   const double *a, const double *xe,
+				   const double *tb, size_t n,
+				   thermo_point_t *out)
+{
+  if (!model || !out || !xe || !tb || late_axis_invalid(a, n) ||
+      !between(Y, 0., .5))
+    return 1;
+  late_model_t m = *model;
+  double xmax = 1. + accepted_constants.atomic.helium_nuclear_charge *
+			 helium_to_hydrogen_number_ratio(Y),
+	 n0 = m.s.hydrogen_density_factor_m3 * hydrogen_mass_fraction(Y),
+	 scale = n0 * accepted_constants.late.thomson_area_m2 *
+		 (accepted_constants.megaparsec_km *
+		  accepted_constants.units.meters_per_km);
+  for (size_t i = 0; i < n; ++i) {
+    if (!between(xe[i], 0., xmax) || !isfinite(tb[i]) || tb[i] <= 0.)
+      return 1;
+    double x = a[i];
+    out[i] = (thermo_point_t){
+	x,  xe[i], tb[i], n0 * xe[i] / (x * x * x), scale * xe[i] / (x * x),
+	0., 0.,	   0.};
+  }
+  double tau = 0.;
+  for (size_t i = n; i-- > 0;) {
+    if (i + 1 < n) {
+      double l0 = log(a[i]), l1 = log(a[i + 1]), lo = l0;
+      if (l1 <= l0)
+	return 1;
+      while (lo < l1) {
+	double hi =
+	    fmin(l1, lo + policy_constants.late_grid.maximum_thermo_log_step);
+	if (hi <= lo)
+	  hi = l1;
+	double mid = .5 * (lo + hi), half = .5 * (hi - lo);
+	for (size_t j = 0; j < GAUSS_HALF_NODES; ++j)
+	  for (int sign = -1; sign <= 1; sign += 2) {
+	    double l = mid +
+		       sign * half * policy_constants.quadrature.gauss_nodes[j],
+		   x = exp(l), w = (l - l0) / (l1 - l0),
+		   e = (1. - w) * xe[i] + w * xe[i + 1];
+	    tau += half * policy_constants.quadrature.gauss_weights[j] * scale *
+		   e * deta(&m, x) / x;
+	  }
+	lo = hi;
+      }
+    }
+    out[i].tau = tau;
+    out[i].transmission = exp(-tau);
+    out[i].visibility_mpc_inv = out[i].opacity_mpc_inv * out[i].transmission;
+    if (!isfinite(tau) || tau < 0. || !isfinite(out[i].visibility_mpc_inv))
+      return 1;
+  }
+  return 0;
+}
+
+int late_thermodynamics(const late_cosmology_t *c, size_t size, double y,
+			const double *a, const double *xe, const double *tb,
+			size_t count, thermo_point_t *out, size_t outsize)
+{
+  late_model_t model;
+
+  if (outsize != sizeof *out || late_model_init(c, size, &model))
+    return 1;
+  return camb_late_thermodynamics_model(&model, y, a, xe, tb, count, out);
+}
+
+static double rel(double x, double y) { return fabs(x - y) / fabs(y); }
+
+int late_check(double *err, double *terr, double *merr)
+{
+  if (!err || !terr || !merr)
+    return 1;
+  *err = 0.;
+  *terr = 0.;
+  *merr = 0.;
+  /* Exact radiation-only background and constant ionization in a
+ * radiation+matter fixture (independent zero-opacity and endpoint
+ * checks). */
+  const double *a = policy_constants.self_check.late_a_grid;
+  late_point_t p[4];
+  late_summary_t s;
+  late_cosmology_t c = {
+      0., 0., 0., accepted_constants.planck_baseline.temperature, 0., 0.};
+  c.hubble = accepted_constants.units.hubble_100_km_s_mpc *
+	     sqrt(photon(c.temperature));
+  if (late_background(&c, sizeof c, a, 4, &s, sizeof s, p, sizeof *p))
+    return 1;
+  for (size_t i = 0; i < 4; ++i) {
+    double e = accepted_constants.late.light_km_s / c.hubble * a[i],
+	   t = e * a[i] * .5 * accepted_constants.megaparsec_km /
+	       (accepted_constants.late.light_km_s *
+		accepted_constants.late.seconds_per_gyr);
+    *err = fmax(*err, fmax(rel(p[i].eta, e),
+			   fmax(rel(p[i].age_gyr, t),
+				rel(p[i].sound_horizon, e / sqrt(3.)))));
+  }
+  c.omega_b = accepted_constants.planck_baseline.omega_b;
+  c.omega_c = accepted_constants.planck_baseline.omega_c;
+  c.neff = accepted_constants.planck_baseline.neutrino_number;
+  double r = photon(c.temperature) *
+	     (1. + equation_neutrino_photon_density_ratio() * c.neff),
+	 m = c.omega_b + c.omega_c;
+  c.hubble = accepted_constants.units.hubble_100_km_s_mpc * sqrt(r + m);
+  if (late_background(&c, sizeof c, a, 4, &s, sizeof s, p, sizeof *p))
+    return 1;
+  for (size_t i = 0; i < 4; ++i) {
+    double e = (accepted_constants.late.light_km_s /
+		accepted_constants.units.hubble_100_km_s_mpc) *
+	       2. * a[i] / (sqrt(r + m * a[i]) + sqrt(r));
+    *err = fmax(*err, rel(p[i].eta, e));
+  }
+  double xe[4] = {0., 0., 0., 0.}, tb[4];
+  for (size_t i = 0; i < 4; ++i)
+    tb[i] = policy_constants.self_check.late_thermo_temp_k;
+  thermo_point_t th[4];
+  if (late_thermodynamics(&c, sizeof c,
+			  accepted_constants.planck_baseline.helium_y, a, xe,
+			  tb, 4, th, sizeof *th))
+    return 1;
+  for (size_t i = 0; i < 4; ++i)
+    if (th[i].tau != 0. || th[i].visibility_mpc_inv != 0. ||
+	th[i].transmission != 1.)
+      return 1;
+  /* Fully ionized constant x_e: independent analytic primitive of
+ * integral da/(a^2 sqrt(r+m a)) for radiation+matter. */
+  for (size_t i = 0; i < 4; ++i)
+    xe[i] = 1.;
+  if (late_thermodynamics(&c, sizeof c,
+			  accepted_constants.planck_baseline.helium_y, a, xe,
+			  tb, 4, th, sizeof *th))
+    return 1;
+  /* Integral in u=1/a: sqrt(u)/(sqrt(r*u+m)), primitive
+ * sqrt(u)*sqrt(r*u+m)/r - m*asinh(sqrt(r*u/m))/r^(3/2). */
+  double factor =
+      critical100() * c.omega_b / accepted_constants.late.proton_mass_kg *
+      hydrogen_mass_fraction(accepted_constants.planck_baseline.helium_y) *
+      accepted_constants.late.thomson_area_m2 *
+      accepted_constants.megaparsec_km *
+      accepted_constants.units.meters_per_km *
+      accepted_constants.late.light_km_s /
+      accepted_constants.units.hubble_100_km_s_mpc;
+  double base = sqrt(r + m) / r - m * asinh(sqrt(r / m)) / (r * sqrt(r));
+  for (size_t i = 0; i < 3; ++i) {
+    double u = 1. / a[i], f = sqrt(u) * sqrt(r * u + m) / r -
+			      m * asinh(sqrt(r * u / m)) / (r * sqrt(r));
+    *terr = fmax(*terr, rel(th[i].tau, factor * (f - base)));
+  }
+  if (*err > policy_constants.self_check.late_distance_tol ||
+      *terr > policy_constants.self_check.late_thermo_tol || th[3].tau != 0. ||
+      th[3].transmission != 1.)
+    return 1;
+  /* The momentum integral approaches relativistic pressure rho/3 early
+ * and becomes pressure-suppressed as the massive species cools. */
+  c = (late_cosmology_t){accepted_constants.planck_baseline.hubble,
+			 accepted_constants.planck_baseline.omega_b,
+			 accepted_constants.planck_baseline.omega_c,
+			 accepted_constants.planck_baseline.temperature,
+			 accepted_constants.planck_baseline.neutrino_number,
+			 accepted_constants.planck_baseline.neutrino_mass};
+  const double ma[3] = {
+      policy_constants.self_check.late_check_massive_early_a,
+      accepted_constants.planck_baseline.recombination_scale_factor, 1.};
+  if (late_background(&c, sizeof c, ma, 3, &s, sizeof s, p, sizeof *p))
+    return 1;
+  double early = p[0].p_nu / p[0].rho_nu;
+  double mid = p[1].p_nu / p[1].rho_nu;
+  double late = p[2].p_nu / p[2].rho_nu;
+  *merr = fmax(rel(early, 1. / 3.), rel(p[2].hubble, c.hubble));
+  return *merr > policy_constants.self_check.late_massive_tol ||
+	 !(0. < late && late < mid && mid < early);
+}

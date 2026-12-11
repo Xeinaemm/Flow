@@ -1,0 +1,269 @@
+#include "test_cases.h"
+#include <camb/camb_second_order.h>
+#include <stdio.h>
+#include <camb/camb_external_nonlinear.h>
+#include <camb/camb_scalar_evolution.h>
+#include <camb/camb_matter.h>
+#include <math.h>
+
+static int sigma_limit(void)
+{
+  const double k[] = {.1, .2, .4, .8};
+  double power[4], refined, nested;
+  const double pi = acos(-1.);
+
+  for (size_t i = 0; i < 4; ++i)
+    power[i] = 2. * pi * pi / (k[i] * k[i] * k[i]);
+  if (camb_sigma_r(k, power, 3, 1e-8, &refined, &nested) ||
+      fabs(refined - sqrt(log(4.))) > 1e-14 || fabs(nested - refined) > 1e-14)
+    return 1;
+  if (camb_sigma_r(k, power, 4, 1e-8, &refined, &nested) ||
+      fabs(refined - sqrt(log(8.))) > 1e-14 || fabs(nested - refined) > 1e-14)
+    return 1;
+  for (size_t i = 0; i < 3; ++i)
+    power[i] *= -0.5;
+  if (camb_tophat_covariance(k, power, 3, 1e-8, &refined, &nested) ||
+      fabs(refined + .5 * log(4.)) > 1e-14 || fabs(nested - refined) > 1e-14)
+    return 1;
+  return 0;
+}
+
+static int massive_weighting(void)
+{
+  late_point_t point = {.conformal_hubble = .1,
+			.rho_gamma = 1.,
+			.rho_b = 1.,
+			.rho_c = 3.,
+			.rho_nu = 1.4};
+  cmb_history_t history = {
+      .count = 1,
+      .summary = {.omega_gamma = 1.,
+		  .omega_nu_massless = .4,
+		  .omega_nu_massive_today = .1},
+      .background = &point,
+  };
+  camb_scalar_sample_t sample = {
+      .matter = {.cdm_contrast = 4.,
+		 .baryon_contrast = 2.,
+		 .baryon_velocity = .2},
+      .metric = {.shear = .3},
+      .weyl = -.4,
+      .massive = {.density = 2. / (.875 * pow(4. / 11., 4. / 3.))},
+  };
+  camb_matter_transfer_t out;
+
+  if (camb_matter_transfer(&history, 0, .2, &sample, &out) ||
+      fabs(out.massive - 2.) > 1e-14 || fabs(out.total - 3.2) > 1e-14 ||
+      fabs(out.non_neutrino - 3.5) > 1e-14 ||
+      fabs(out.k2_weyl + .016) > 1e-14 ||
+      fabs(out.newtonian_cdm_velocity + .6) > 1e-14 ||
+      fabs(out.newtonian_baryon_velocity + 1.) > 1e-14)
+    return 1;
+  return 0;
+}
+
+static int nonlinear_projection(void)
+{
+  late_point_t axis[] = {{.eta = 1.}, {.eta = 2.}, {.eta = 3.}, {.eta = 4.}};
+  cmb_history_t history = {.count = 4, .background = axis};
+  const size_t epochs[] = {1, 3};
+  const double weyl[] = {-.5, -.5, -.5, -.5};
+  const camb_matter_amplitude_t growth[] = {{2., 1.}, {2., 1.}};
+  camb_matter_amplitude_t out;
+  double expected;
+
+  if (cmb_lensing_transfer(2, .5, &history, 2., weyl, 4, &expected) ||
+      camb_project_nonlinear_weyl(&history, 2, .5, 2., weyl, epochs, growth, 2,
+				  &out) ||
+      !(expected > 0.) || fabs(out.lqc / expected - 2.) > 1e-14 ||
+      out.gr != expected)
+    return 1;
+  const int ells[] = {2, 3};
+  camb_matter_amplitude_t grid[3] = {{0}, {-7., -7.}, {0}};
+  if (camb_project_nonlinear_weyl_grid(&history, ells, 2, .5, 2., weyl, epochs,
+				       growth, 2, grid, 2) ||
+      grid[0].lqc != out.lqc || grid[0].gr != out.gr || grid[1].lqc != -7. ||
+      grid[1].gr != -7. ||
+      cmb_lensing_transfer(3, .5, &history, 2., weyl, 4, &expected) ||
+      grid[2].gr != expected || fabs(grid[2].lqc / expected - 2.) > 1e-14)
+    return 1;
+  const camb_matter_amplitude_t shared[] = {{2., 2.}, {2., 2.}};
+  if (camb_project_nonlinear_weyl_grid(&history, ells, 2, .5, 2., weyl, epochs,
+				       shared, 2, grid, 2) ||
+      grid[0].lqc != out.lqc || grid[0].gr != out.lqc ||
+      grid[2].gr != grid[2].lqc || fabs(grid[2].gr / expected - 2.) > 1e-14)
+    return 1;
+  return 0;
+}
+
+static int external_nonlinear(void)
+{
+  const double kh[] = {.01, .07, .2, .8};
+  const double z[] = {0., .4, 1.3, 3.};
+  /* CAMB 1.6.6 TInterpGrid2D, including queries clamped to two grid edges. */
+  const double reference[] = {1.1876507876717493, 1.0103570983273171,
+			      1.8760801549802197};
+  const double h = .674;
+  const double k[] = {.11 * h, .9 * h};
+  double ratio[16], power[] = {2., 3.}, result;
+  int rc = 1;
+
+  for (size_t j = 0; j < 4; ++j)
+    for (size_t i = 0; i < 4; ++i)
+      ratio[j * 4 + i] =
+	  1. + sin(2. * kh[i]) * exp(-z[j] / 3.) + .1 * kh[i] * z[j];
+
+  camb_external_nonlinear_t *grid =
+      camb_external_nonlinear_create(kh, 4, z, 4, ratio);
+  if (!grid)
+    return 1;
+  if (camb_external_nonlinear_ratio(grid, .11, .55, &result) ||
+      fabs(result - reference[0]) > 1e-12 ||
+      camb_external_nonlinear_ratio(grid, .001, 4., &result) ||
+      fabs(result - reference[1]) > 1e-12 ||
+      camb_external_nonlinear_power(grid, h, .55, k, power, 2, power) ||
+      fabs(power[0] - 2. * reference[0] * reference[0]) > 1e-12 ||
+      fabs(power[1] - 3. * reference[2] * reference[2]) > 1e-12)
+    goto out;
+  rc = 0;
+out:
+  camb_external_nonlinear_free(grid);
+  return rc;
+}
+
+static int external_lensing(const cmb_cosmology_t *cosmology,
+			    const cmb_history_t *history)
+{
+  const double kh[] = {.001, .01};
+  const double z[] = {0., 10.};
+  const double ratio[] = {2., 2., 2., 2.};
+  const int ell = 3;
+  const double k[] = {.001, .0015, .002};
+  const transfer_power_t power[] = {
+      {.scalar = 2.1e-9, .gr_scalar = 2.1e-9},
+      {.scalar = 2.1e-9, .gr_scalar = 2.1e-9},
+      {.scalar = 2.1e-9, .gr_scalar = 2.1e-9},
+  };
+  const size_t epochs[] = {0, history->count - 1};
+  camb_lensing_power_t linear, external;
+  angular_result_t primary, corrected;
+  cmb_point_t lqc[4], gr[4];
+  int rc = 1;
+  camb_external_nonlinear_t *grid =
+      camb_external_nonlinear_create(kh, 2, z, 2, ratio);
+  if (!grid)
+    return 1;
+  if (!camb_scalar_spectra_lensing(cosmology, history, &ell, 1, k, power, 3, 1.,
+				   &primary, &linear) &&
+      !camb_scalar_spectra_external(cosmology, history, &ell, 1, k, power, 3,
+				    1., epochs, 2, grid, &corrected,
+				    &external) &&
+      primary.gr_cl.tt == corrected.gr_cl.tt &&
+      fabs(external.gr_phi_phi / linear.gr_phi_phi - 4.) < 1e-12 &&
+      fabs(external.lqc_phi_phi / linear.lqc_phi_phi - 4.) < 1e-12 &&
+      !camb_scalar_lensed_external(cosmology, history, k, power, 3, 10, 3, 1.,
+				   0, epochs, 2, grid, lqc, gr) &&
+      fabs(gr[3].phi_phi / external.gr_phi_phi - 1.) < 1e-12 && gr[3].tt > 0. &&
+      lqc[3].tt == gr[3].tt)
+    rc = 0;
+  camb_external_nonlinear_free(grid);
+  return rc;
+}
+
+/** Compare CAMB 1.6.6 TSecondOrderPK on an identical log-spline table. */
+static int second_order_reference(void)
+{
+  const double kh[] = {.00015, .0005, .001, .003, .008, .02, .05,
+		       .1,     .2,    .4,   .8,	  1.5,	3.};
+  enum { count = sizeof kh / sizeof kh[0] };
+  const size_t indices[] = {7, 9, 12};
+  const camb_second_order_ratio_t reference[] = {
+      {.9941911495598722, .9788029589102736, .9861144071182395},
+      {1.0760351060396200, .9238721528039088, .9944983084158184},
+      {2.2772781901258528, 2.9372116361735707, 2.6539114152884964},
+  };
+  double power[count];
+  camb_second_order_ratio_t ratios[count];
+
+  for (size_t i = 0; i < count; ++i) {
+    double scale = kh[i] / .12;
+    power[i] = 1500. * pow(kh[i] / .1, .96) / pow(1. + scale * scale, 1.55);
+  }
+  if (camb_second_order_ratios(kh, power, count, ratios) ||
+      ratios[2].density != 1. || ratios[2].velocity != 1. ||
+      ratios[2].density_velocity != 1.)
+    return 1;
+  for (size_t i = 0; i < sizeof indices / sizeof indices[0]; ++i) {
+    const camb_second_order_ratio_t *row = ratios + indices[i];
+    if (fabs(row->density / reference[i].density - 1.) > 2e-5 ||
+	fabs(row->velocity / reference[i].velocity - 1.) > 2e-5 ||
+	fabs(row->density_velocity / reference[i].density_velocity - 1.) >
+	    2e-5) {
+      fprintf(stderr, "Second-order reference at k/h %.8g: %.12g %.12g %.12g\n",
+	      kh[indices[i]], row->density, row->velocity,
+	      row->density_velocity);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int external_lensing_reference(void)
+{
+  const cmb_cosmology_t model = {67.4,	.0224, .12,    .054, 0.,
+				 3.046, .245,  2.7255, 1.};
+  cmb_history_t history = {0};
+  int failed = cmb_history_build_early(&model, 4001, 1e-8, 800, &history) ||
+	       external_lensing(&model, &history);
+  cmb_history_release(&history);
+  return failed;
+}
+
+static int transfer_reference(void)
+{
+  /* CAMB 1.6.6 Transfer_tot at z=0 with constant A_s=2.1e-9, no
+	 * massive species, accuracy and lAccuracyBoost both 2. Units Mpc^3.
+	 */
+  const double k[] = {.0021260541696101428, .020171439792960887,
+		      .099339599907398227};
+  const double reference[] = {30972.877283064743, 63506.986445123337,
+			      11169.570518437984};
+  const transfer_power_t powers[] = {
+      {4.2e-9, 0., 2.1e-9, 0.},
+      {4.2e-9, 0., 2.1e-9, 0.},
+      {4.2e-9, 0., 2.1e-9, 0.},
+  };
+  const cmb_cosmology_t model = {67.4,	.0224, .12,    .054, 0.,
+				 3.046, .245,  2.7255, 1.};
+  camb_matter_power_t out[2][3];
+  cmb_history_t history = {0};
+  int rc = 1;
+
+  if (cmb_history_build_early(&model, 4001, 1e-8, 800, &history))
+    goto out_free;
+  const size_t epochs[] = {history.count * 3 / 4, history.count - 1};
+
+  if (camb_matter_power(&model, &history, epochs, 2, k, powers, 3, .5, out[0]))
+    goto out_free;
+  for (size_t i = 0; i < 3; ++i)
+    if (fabs(out[1][i].gr_total / reference[i] - 1.) > .0015 ||
+	out[1][i].gr_total != out[1][i].gr_non_neutrino ||
+	!(out[0][i].gr_total < out[1][i].gr_total) ||
+	fabs(out[1][i].total / out[1][i].gr_total - 2.) > 1e-14)
+      goto out_free;
+  rc = 0;
+out_free:
+  cmb_history_release(&history);
+  return rc;
+}
+
+int main(int argc, char **argv)
+{
+  const test_case_t cases[] = {
+      TEST_CASE(transfer_reference),	 TEST_CASE(external_lensing_reference),
+      TEST_CASE(second_order_reference), TEST_CASE(sigma_limit),
+      TEST_CASE(massive_weighting),	 TEST_CASE(nonlinear_projection),
+      TEST_CASE(external_nonlinear),
+  };
+  return run_test_cases(argc, argv, cases, sizeof cases / sizeof cases[0]);
+}
