@@ -1,0 +1,8 @@
+/obj/
+/bin/
+/documentation/html/
+/.vs/
+*.download
+/.tools/*.exe
+/.tools/*.gz
+/.tools/obj.path

@@ -1,0 +1,9 @@
+# Preserve source fingerprints across Windows and Linux checkouts.
+* text=auto eol=lf
+*.sqlite3 binary
+*.sqlite binary
+*.db binary
+*.zip binary
+*.png binary
+*.gz binary
+*.dll binary
