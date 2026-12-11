@@ -1,9 +1,53 @@
 #include "test_cases.h"
 #include <camb/camb_scalar.h>
 #include <camb/camb_scalar_evolution.h>
+#include <camb/camb_flat_projection.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/* Cross-check the fused recurrence on both sides of the turning point,
+ * at the observer, and with lensing endpoints inside history intervals. */
+static int flat_band(void)
+{
+  const double distances[] = {7100., 2600., 2508.1, 1250.4, 511.9, 100.,
+			      20.,   2.5,   .51,    .49,    .01,   0.};
+  enum { n = sizeof distances / sizeof distances[0], lmax = 2600 };
+  late_point_t axis[n] = {0};
+  thermo_point_t thermo[n] = {0};
+  scalar_temperature_terms_t sources[n];
+  double weyl[n], polter[n];
+  cmb_history_t history = {.count = n, .background = axis, .thermo = thermo};
+  transfer_node_t nodes[lmax - 1] = {0};
+  camb_matter_amplitude_t lens[lmax - 1] = {0};
+  for (int i = 0; i < n; ++i) {
+    axis[i].eta = 7200. - distances[i];
+    thermo[i].transmission = .8;
+    thermo[i].visibility_mpc_inv = .01;
+    sources[i] = (scalar_temperature_terms_t){.1, .2, -.4, .001};
+    polter[i] = .01 * (1. + i);
+    weyl[i] = -.1 + .002 * i;
+  }
+  if (camb_project_flat_band(&history, 1., sources, polter, weyl, 200., lmax,
+			     nodes, lens, 1, 0) ||
+      camb_project_flat_band(&history, 1., NULL, NULL, weyl, 200., lmax, NULL,
+			     lens, 1, 1))
+    return 1;
+  const int orders[] = {2, 3, 7, 19, 20, 99, 100, 511, 512, 1250, 2508, 2600};
+  for (size_t i = 0; i < sizeof orders / sizeof orders[0]; ++i) {
+    int l = orders[i], j = l - 2;
+    double t, e, p;
+    if (cmb_temperature_transfer(l, 1., &history, sources, n, &t) ||
+	cmb_polarization_transfer(l, 1., &history, polter, n, &e) ||
+	cmb_lensing_transfer(l, 1., &history, 200., weyl, n, &p) ||
+	!(fabs(nodes[j].scalar_t - t) < 1e-12 * (1. + fabs(t))) ||
+	!(fabs(nodes[j].scalar_e - e) < 1e-12 * (1. + fabs(e))) ||
+	!(fabs(lens[j].lqc - p) < 1e-12 * (1. + fabs(p))) ||
+	lens[j].gr != lens[j].lqc)
+      return 1;
+  }
+  return 0;
+}
 
 static int integrated_scalar(void)
 {
@@ -69,7 +113,11 @@ static int integrated_scalar(void)
 	fabs(lqc.tt / gr.tt - 2.) > 1e-13 ||
 	fabs(lqc.ee / gr.ee - 2.) > 1e-13 ||
 	fabs(lqc.te / gr.te - 2.) > 1e-13 || !(lensing[i].gr_phi_phi > 0.) ||
-	fabs(lensing[i].lqc_phi_phi / lensing[i].gr_phi_phi - 2.) > 1e-13)
+	fabs(lensing[i].lqc_phi_phi / lensing[i].gr_phi_phi - 2.) > 1e-13 ||
+	!(fabs(lensing[i].cross.lqc_phi_t / lensing[i].cross.gr_phi_t - 2.) <
+	  1e-12) ||
+	!(fabs(lensing[i].cross.lqc_phi_e / lensing[i].cross.gr_phi_e - 2.) <
+	  1e-12))
       goto out_free;
   }
   if (camb_scalar_lensed(&cosmology, &history, k, powers, 3, 20, 4, 1., 0,
@@ -525,6 +573,7 @@ int main(int argc, char **argv)
       TEST_CASE(hierarchy_rhs),
       TEST_CASE(initial_conditions),
       TEST_CASE(integrated_scalar),
+      TEST_CASE(flat_band),
       TEST_CASE(dark_energy_fluid),
       TEST_CASE(nonlinear_lensing),
       TEST_CASE(acoustic_mode),

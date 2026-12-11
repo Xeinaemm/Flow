@@ -391,7 +391,7 @@ static int angular_hash(const angular_result_t *r, int ell_max,
   unsigned char *b;
   int bad = 0;
 
-  if (!r || ell_max < 2 || ell_max > ANGULAR_GRID_MAX_ELL ||
+  if (!r || ell_max < 2 || ell_max > TRANSFER_BANK_MAX_ELL ||
       !positive(temperature))
     return 1;
   n = (size_t)(ell_max - 1);
@@ -626,7 +626,7 @@ static int valid_a(const derived_angular_t *a)
   return a->abi == 1 && a->angular_abi == ANGULAR_ABI &&
 	 a->bank_abi == TRANSFER_BANK_ABI && name_ok(a->name) &&
 	 name_ok(a->primordial_name) && a->transfer_id > 0 && a->ell_max >= 2 &&
-	 a->ell_max <= ANGULAR_GRID_MAX_ELL && a->node_count >= 3 &&
+	 a->ell_max <= TRANSFER_BANK_MAX_ELL && a->node_count >= 3 &&
 	 a->node_count <= ANGULAR_GRID_MAX_NODES && a->node_count % 2 == 1 &&
 	 (uint64_t)(a->ell_max - 1) * (uint64_t)a->node_count <=
 	     TRANSFER_MAX_SAMPLES &&

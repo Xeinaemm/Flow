@@ -2,7 +2,7 @@
 function(source_identity)
     set(CATALOG_SHA "c63005b5f75f84ee1b3107161196efc2e89a88fdab042426fcb0a99932df0804")
     file(GLOB_RECURSE source RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS
-        "${SOURCE}/*.c" "${INCLUDE}/*.h"
+        "${SOURCE}/*.c" "${SOURCE}/*.inc" "${INCLUDE}/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/*.cmake")
     file(GLOB_RECURSE schemas RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/database/*.sql")

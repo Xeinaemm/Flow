@@ -669,6 +669,61 @@ int cmb_polarization_transfer(unsigned ell, double k,
 					  out);
 }
 
+/* CAMB 1.6.6 cmbmain.f90, small-scale potential projection. Evaluate
+ * the time-interpolated source at q f_K(chi) = ell + 1/2. */
+static int limber_lensing(unsigned ell, double q,
+			  const struct radial_mode *mode,
+			  const cmb_history_t *history, double scattering,
+			  const double *weyl, double *out)
+{
+  const late_point_t *axis = history->background;
+  size_t lo = 0, hi = history->count - 1;
+  double today = axis[hi].eta, order = ell + .5, radius = order / q;
+  double distance = radius, jacobian = 1.;
+  if (mode->sign) {
+    double r = order / mode->nu;
+    if (mode->sign > 0 && r >= 1.)
+      return 1;
+    distance = (mode->sign > 0 ? asin(r) : asinh(r)) / mode->inverse_radius;
+    double ratio = ell / mode->nu;
+    jacobian = sqrt(1. - mode->sign * ratio * ratio);
+  }
+  double eta = today - distance;
+  if (eta <= scattering ||
+      distance < policy_constants.camb_numerical.projection_today_margin) {
+    *out = 0.;
+    return 0;
+  }
+  while (hi - lo > 1) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (axis[mid].eta <= eta)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  double source[2] = {0};
+  for (size_t i = lo; i <= hi; ++i) {
+    double t = axis[i].eta;
+    if (t <= scattering ||
+	today - t < policy_constants.camb_numerical.projection_today_margin)
+      continue;
+    double geometry =
+	mode->sign
+	    ? mode->inverse_radius * transverse_distance(mode, t - scattering) /
+		  (transverse_distance(mode, today - scattering) *
+		   transverse_distance(mode, today - t))
+	    : (t - scattering) / ((today - scattering) * (today - t));
+    source[i - lo] = -2. * weyl[i] * geometry;
+  }
+  double fraction = (eta - axis[lo].eta) / (axis[hi].eta - axis[lo].eta);
+  double result = ((1. - fraction) * source[0] + fraction * source[1]) *
+		  sqrt(pi / (2. * order * jacobian)) / q;
+  if (!isfinite(result) || !(fraction >= 0. && fraction <= 1.))
+    return 1;
+  *out = result;
+  return 0;
+}
+
 static int lensing_integrand(unsigned ell, const struct radial_mode *mode,
 			     double eta, double today, double last_scattering,
 			     double weyl, double *out)
@@ -711,6 +766,8 @@ int cmb_lensing_transfer_curved(unsigned ell, double q, double curvature,
     return 1;
   if (mode.sign > 0 && mode.inverse_radius * (today - last_scattering) >= pi)
     return 1;
+  if (history->limber_phi_lmin && ell >= history->limber_phi_lmin)
+    return limber_lensing(ell, q, &mode, history, last_scattering, weyl, out);
   for (size_t i = 1; i < count; ++i) {
     double left = history->background[i - 1].eta;
     double right = history->background[i].eta;

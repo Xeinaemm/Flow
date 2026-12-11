@@ -28,6 +28,11 @@ typedef struct {
   camb_halofit_version_t halofit;
   const struct camb_external_nonlinear_t *external_nonlinear;
   const camb_initial_power_law_t *power_law;
+  unsigned workers;
+  unsigned limber_phi_lmin;
+  int acoustic_grid;
+  int print_lens_cross;
+  int lens_template;
 } cmb_c_projection_t;
 
 typedef struct {
@@ -48,6 +53,18 @@ typedef struct {
   int omit_helium_second;
   const camb_helium_reionization_t *helium_reionization;
 } cmb_options_t;
+
+typedef struct {
+  double commander, simall, lensing, plik, total;
+} cmb_planck_loglike_t;
+
+/** Evaluate the selected PR3 products on two sets of raw C_l, indexed by
+ * ell up to options->lmax inclusive. Each spectrum has count rows. Supply
+ * the extracted plc_3.0 root and optional nuisance JSON via options.
+ * Unselected components are zero. On failure neither output is changed. */
+int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
+			const cmb_point_t *gr, size_t count,
+			cmb_planck_loglike_t out[2]);
 
 /** Print the CMB history and an optional BAO row at positive bao_redshift.
  * A zero bao_redshift omits the BAO row. Returns nonzero on failure.
@@ -85,6 +102,10 @@ int cmb_project_c_scalar(const cmb_options_t *options,
 
 int cmb_print_c_scalar(const cmb_options_t *options,
 		       const derived_primordial_t *primordial);
+/** Unlensed, compensated vector mode with CAMB's scalar primordial spectrum. */
+int cmb_print_vectors(const cmb_options_t *options,
+		      const derived_primordial_t *primordial, double shear,
+		      double stress);
 /* Caller holds the cooperative database lock and has verified primordial. */
 int cmb_evaluate(const char *dbpath, const char *source_run,
 		 const derived_primordial_t *primordial,

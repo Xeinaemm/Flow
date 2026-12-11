@@ -245,6 +245,8 @@ accepted_constants_t accepted_constants = {
     .cosmology =
 	{
 	    .neutrino_temp_ratio_4_11 = 3.636363636363636464566e-01,
+        .standard_neutrino_neff = 3.044,
+        .neutrino_number_integral_i2 = 1.8030853547393914281,
 	    .fermion_boson_stat_factor = .875,
 	    .baryon_photon_sound_factor = .75,
 	    .helium_electron_nucleon_factor = .75,

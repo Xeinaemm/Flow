@@ -14,4 +14,11 @@ int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
 		     int input_lmax, int output_lmax, size_t angular_steps,
 		     angular_power_t *output);
 
+/** As above, continuing the input through input_lmax + 650 using the
+ * CAMB 1.6.6 high-L template, with independent CMB and potential anchors. */
+int camb_lens_scalar_template(const angular_power_t *unlensed,
+			      const double *phi_phi, int input_lmax,
+			      int output_lmax, size_t angular_steps,
+			      angular_power_t *output);
+
 #endif

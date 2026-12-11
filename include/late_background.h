@@ -3,8 +3,9 @@
 #include <constants.h>
 #include <angular_transfer.h>
 #define LATE_ABI 1
-/* Flat Lambda model, post-annihilation thermal radiation, one massive
- * neutrino species if sum_mnu>0; residual N_eff-1 is massless. */
+/* Post-annihilation radiation. For positive sum_mnu, use CAMB's single
+ * heated massive species and assign the residual N_eff to massless species.
+ * Masses too small to resolve above the radiation floor remain massless. */
 typedef struct {
   double hubble, omega_b, omega_c, temperature, neff, sum_mnu;
 } late_cosmology_t;

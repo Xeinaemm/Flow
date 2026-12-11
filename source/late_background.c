@@ -49,6 +49,25 @@ static void massive(const late_model_t *m, double a, double *r, double *p)
   *p = m->nu_scale * pressure / 3.;
 }
 
+/* CAMB converts sum_mnu to a present-day energy density assuming cold
+ * particles. Invert the thermal integral to include their kinetic energy
+ * without adding it to that specified density a second time. */
+static double thermal_mass_ratio(late_model_t *m, double cold_ratio,
+				 double target)
+{
+  double lo = 0., hi = cold_ratio;
+  for (int i = 0; i < 50; ++i) {
+    double rho, pressure;
+    m->mass_ratio = .5 * (lo + hi);
+    massive(m, 1., &rho, &pressure);
+    if (rho < target)
+      lo = m->mass_ratio;
+    else
+      hi = m->mass_ratio;
+  }
+  return .5 * (lo + hi);
+}
+
 int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
 			   double w0, double wa, late_model_t *m)
 {
@@ -71,8 +90,7 @@ int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
   m->s.neutrino_temperature_ev = accepted_constants.late.boltzmann_j_k *
 				 c->temperature * tr /
 				 accepted_constants.late.electronvolt_j;
-  m->s.omega_nu_massless =
-      m->s.omega_gamma * fnu * (c->neff - (c->sum_mnu > 0. ? 1. : 0.));
+  m->s.omega_nu_massless = m->s.omega_gamma * fnu * c->neff;
   m->s.hydrogen_density_factor_m3 =
       critical100() * c->omega_b / accepted_constants.late.proton_mass_kg;
   if (c->sum_mnu > 0.) {
@@ -80,8 +98,14 @@ int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
 	 * thermal species is q^2/(exp(q)+1); omit tail q>50 (negligible
 	 * here). */
     size_t k = 0;
-    m->mass_ratio = c->sum_mnu / m->s.neutrino_temperature_ev;
-    m->nu_scale = m->s.omega_gamma * fnu / i3;
+    double standard = accepted_constants.cosmology.standard_neutrino_neff;
+    double degeneracy = fmin(c->neff, standard / 3.);
+    double number = pow(fmin(c->neff, standard) / 3., .75);
+    double cold_ratio =
+	c->sum_mnu / m->s.neutrino_temperature_ev * number / degeneracy;
+    double target = cold_ratio *
+		    accepted_constants.cosmology.neutrino_number_integral_i2 /
+		    i3;
     for (size_t j = 0; j < NEUTRINO_SEGMENTS; ++j) {
       double mid = .5 * (policy_constants.quadrature.neutrino_edges[j] +
 			 policy_constants.quadrature.neutrino_edges[j + 1]),
@@ -97,8 +121,16 @@ int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
 	  ++k;
 	}
     }
-    double p;
-    massive(m, 1., &m->s.omega_nu_massive_today, &p);
+    /* ThermalNuBackground_find_nu_mass_for_rho uses this radiation floor. */
+    if (target > 1.001) {
+      double relativistic = m->s.omega_gamma * fnu * degeneracy;
+      m->s.omega_nu_massless = m->s.omega_gamma * fnu * (c->neff - degeneracy);
+      m->s.neutrino_temperature_ev *= pow(degeneracy, .25);
+      m->nu_scale = relativistic / i3;
+      m->s.omega_nu_massive_today = relativistic * target;
+      m->mass_ratio =
+	  thermal_mass_ratio(m, cold_ratio, m->s.omega_nu_massive_today);
+    }
   }
   double h = c->hubble / accepted_constants.units.hubble_100_km_s_mpc,
 	 used = m->s.omega_gamma + m->s.omega_nu_massless +

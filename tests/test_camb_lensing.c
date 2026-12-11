@@ -84,11 +84,68 @@ static int quadrature_reference(void)
   return 0;
 }
 
+/* Isolate the extrapolation and remapping by feeding CAMB's own unlensed
+ * spectra into the C kernel. This short band deliberately makes BB depend
+ * on the continuation beyond the last supplied multipole. */
+static int template_reference(void)
+{
+  static const struct {
+    int ell;
+    angular_power_t dl;
+  } expected[] = {
+      {2, {1021.80, .0308973, 1.55693e-6, 2.62791}},
+      {10, {819.255, .00303836, 2.85029e-5, .843621}},
+      {40, {1231.68, .0575015, .000432963, 1.76245}},
+      {90, {2404.27, .624125, .00219357, -16.7039}},
+      {135, {3884.12, 1.11834, .00503715, -43.0403}},
+      {180, {5254.33, .826804, .00944643, -35.7625}},
+      {200, {5613.46, .688242, .0119686, -15.4460}},
+  };
+  enum { last = 320, output_last = 200 };
+  angular_power_t input[last + 1] = {{0}}, lensed[output_last + 1];
+  double phi[last + 1] = {0};
+  FILE *fp = fopen(CAMB_REMAP_INPUT, "r");
+  char header[256];
+  if (!fp)
+    return 1;
+  int ok = fgets(header, sizeof header, fp) && fgets(header, sizeof header, fp);
+  for (int ell = 2; ok && ell <= last; ++ell) {
+    int index;
+    double tt, ee, te, pp;
+    double ll = ell * (ell + 1.), f = 2. * acos(-1.) / ll;
+    ok = fscanf(fp, "%d%lf%lf%lf%lf", &index, &tt, &ee, &te, &pp) == 5 &&
+	 index == ell;
+    if (ok) {
+      input[ell] = (angular_power_t){f * tt, f * ee, 0., f * te};
+      phi[ell] = f * pp / ll;
+    }
+  }
+  fclose(fp);
+  if (!ok || camb_lens_scalar_template(input, phi, last, output_last, 8 * last,
+				       lensed))
+    return 1;
+  for (size_t i = 0; i < sizeof expected / sizeof expected[0]; ++i) {
+    int ell = expected[i].ell;
+    double f = ell * (ell + 1.) / (2. * acos(-1.));
+    angular_power_t have = lensed[ell], want = expected[i].dl;
+    double residual = fmax(fmax(fabs(f * have.tt / want.tt - 1.),
+				fabs(f * have.ee / want.ee - 1.)),
+			   fmax(fabs(f * have.bb / want.bb - 1.),
+				fabs(f * have.te / want.te - 1.)));
+    printf("CAMB extended remapping ell=%d relative residual=%.8g\n", ell,
+	   residual);
+    if (!(residual < 3e-5))
+      return 1;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   const test_case_t cases[] = {
       TEST_CASE(zero_potential),
       TEST_CASE(quadrature_reference),
+      TEST_CASE(template_reference),
   };
   return run_test_cases(argc, argv, cases, sizeof cases / sizeof cases[0]);
 }

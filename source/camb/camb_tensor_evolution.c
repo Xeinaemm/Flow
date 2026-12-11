@@ -146,9 +146,9 @@ int camb_tensor_evolve(const cmb_cosmology_t *cosmology,
   e.density_factor = 3. * hubble_unit * hubble_unit;
   e.massless_per_photon =
       history->summary.omega_nu_massless / history->summary.omega_gamma;
-  if (cosmology->sum_mnu > 0.) {
-    e.mass = cosmology->sum_mnu / history->summary.neutrino_temperature_ev;
-    e.massive_per_photon = equation_neutrino_photon_density_ratio();
+  if (history->neutrino_mass_ratio > 0.) {
+    e.mass = history->neutrino_mass_ratio;
+    e.massive_per_photon = history->massive_per_photon;
     if (!isfinite(e.mass) || camb_neutrino_rule(1., e.nodes, bins))
       return 1;
   }

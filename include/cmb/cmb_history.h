@@ -18,6 +18,10 @@ typedef struct {
   int dynamical_dark_energy;
   double dark_energy_w0, dark_energy_wa;
   double spatial_curvature; /* Spatial K in Mpc^-2. */
+  unsigned limber_phi_lmin; /* Zero keeps exact radial lensing projection. */
+  double neutrino_mass_ratio; /* Mass in units of today's thermal energy. */
+  double
+      massive_per_photon; /* Relativistic energy density relative to photons. */
 } cmb_history_t;
 
 /* The shared default grid size is

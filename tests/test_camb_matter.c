@@ -40,6 +40,7 @@ static int massive_weighting(void)
       .summary = {.omega_gamma = 1.,
 		  .omega_nu_massless = .4,
 		  .omega_nu_massive_today = .1},
+      .massive_per_photon = .875 * pow(4. / 11., 4. / 3.),
       .background = &point,
   };
   camb_scalar_sample_t sample = {

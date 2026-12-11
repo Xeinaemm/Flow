@@ -2665,13 +2665,20 @@ static int cmb_help(void)
        " [--no-count-density] [--count-rsd] [--count-radial] "
        "[--count-doppler] [--count-time-delay] [--count-isw] "
        "[--count-potential] [--count-magnification] [--count-slope S]\n"
+       " flow cmb --vectors --sum-mnu 0 --k-min K --k-max K [--power-law | "
+       "--run NAME --history instant|matter --factor F --window W]\n"
+       " [--vector-shear S] [--magnetic-stress M] [--k-nodes N] [--lmax N] "
+       "[--points]\n"
        " flow cmb --c-scalar [--power-law | --history instant|matter "
        "--factor F "
        "--window W]\n"
        " --k-min K --k-max K [--k-nodes N] [--lmax N] [--lens-lmax N] "
        "[--tensors] [--halofit|--nonlinear-ratio PATH] "
-       "[--spectra-only|--planck-low] [--points]\n"
+       "[--spectra-only|--planck-low|--planck-lensing|--planck-plik|--planck-"
+       "pr3] [--points]\n"
        " [--omk OK --w0 W --wa A] [--reionization-exp]\n"
+       " [--acoustic-grid] [--limber-phi-lmin L] [--lens-template] "
+       "[--lens-cross] [--workers N]\n"
        " flow cmb --matter-power Z --power-law --k-min K --k-max K "
        "[--k-nodes N] [--second-order|--halofit|--nonlinear-ratio PATH] "
        "[--sigma8|--sigma-r MPC_OVER_H] [--omk OK --w0 W --wa A]\n"
@@ -2704,6 +2711,10 @@ typedef struct {
   double factor, window, k_min, k_max, w0, wa, omk;
   unsigned k_nodes;
   int history, spectra_only, history_only, c_scalar, lens_lmax, tensors;
+  int vectors, vector_parameters, explicit_scalar;
+  unsigned limber_phi_lmin;
+  int acoustic_grid, print_lens_cross, lens_template;
+  double vector_shear, magnetic_stress;
   camb_halofit_version_t halofit;
   int second_order, matter_power;
   double matter_redshift, sigma_radius, lensing_amplitude;
@@ -2730,7 +2741,7 @@ typedef struct {
   camb_initial_power_law_t primordial_power;
   camb_gaussian_window_t counts, lensing;
   camb_count_terms_t count_terms;
-  char *workers;
+  unsigned workers;
   cmb_options_t solver;
 } CmbCommand;
 
@@ -2806,6 +2817,8 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       {"--matter-power", &command->matter_redshift},
       {"--sigma-r", &command->sigma_radius},
       {"--alens", &command->lensing_amplitude},
+      {"--vector-shear", &command->vector_shear},
+      {"--magnetic-stress", &command->magnetic_stress},
       {"--hmcode-log-agn-temperature", &command->feedback.log_agn_temperature},
       {"--hmcode-a-baryon", &command->feedback.baryon_concentration},
       {"--halofit-min-kh", &command->feedback.min_kh},
@@ -2934,7 +2947,25 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       continue;
     }
     if (!strcmp(arg, "--c-scalar")) {
+      command->explicit_scalar = 1;
       command->c_scalar = 1;
+      continue;
+    }
+    if (!strcmp(arg, "--vectors")) {
+      command->vectors = 1;
+      command->c_scalar = 1;
+      continue;
+    }
+    if (!strcmp(arg, "--acoustic-grid")) {
+      command->acoustic_grid = 1;
+      continue;
+    }
+    if (!strcmp(arg, "--lens-template")) {
+      command->lens_template = 1;
+      continue;
+    }
+    if (!strcmp(arg, "--lens-cross")) {
+      command->print_lens_cross = 1;
       continue;
     }
     if (!strcmp(arg, "--tensors")) {
@@ -2982,6 +3013,8 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     if (i + 1 == argc)
       return 2;
     parameter = argv[++i];
+    if (!strcmp(arg, "--vector-shear") || !strcmp(arg, "--magnetic-stress"))
+      command->vector_parameters = 1;
     if (!strcmp(arg, "--sigma-r")) {
       if (command->sigma_selected)
 	return 2;
@@ -3051,10 +3084,13 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     else if (!strcmp(arg, "--workers") &&
 	     !number(parameter, 1, (unsigned)policy_constants.resource.workers,
 		     &value))
-      command->workers = parameter;
+      command->workers = value;
     else if (!strcmp(arg, "--lmax") &&
 	     !number(parameter, 2, CMB_HIGH_MAX_ELL, &value))
       command->solver.lmax = (int)value;
+    else if (!strcmp(arg, "--limber-phi-lmin") &&
+	     !number(parameter, 2, ANGULAR_GRID_MAX_ELL, &value))
+      command->limber_phi_lmin = value;
     else if (!strcmp(arg, "--lens-lmax") &&
 	     !number(parameter, 3, ANGULAR_GRID_MAX_ELL, &value))
       command->lens_lmax = (int)value;
@@ -3144,7 +3180,37 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
   int planck_likelihood =
       command->solver.planck_low || lensing_likelihood || plik_likelihood;
   int high_ell_likelihood = lensing_likelihood || plik_likelihood;
+  if (command->print_lens_cross &&
+      (!command->explicit_scalar || command->spectra_only ||
+       (planck_likelihood && !command->power_law)))
+    return 2;
+  if ((command->limber_phi_lmin || command->acoustic_grid ||
+       command->lens_template || command->print_lens_cross) &&
+      (command->vectors || command->line_21cm || command->source_windows ||
+       command->matter_power || command->history_only ||
+       (command->acoustic_grid && command->omk != 0.)))
+    return 2;
+  if ((command->vector_parameters && !command->vectors) ||
+      (command->vectors &&
+       (command->explicit_scalar || command->history_only ||
+	command->source_windows || command->line_21cm ||
+	command->matter_power || command->solver.scalar_initial ||
+	command->tensors || command->halofit || command->nonlinear_ratio ||
+	command->lens_lmax || command->lensing_amplitude_set ||
+	command->spectra_only || planck_likelihood || c->sum_mnu != 0. ||
+	command->omk || command->w0 != -1. || command->wa))) {
+    fprintf(stderr, "Vector-only spectra require --vectors --sum-mnu 0 and "
+		    "flat Lambda CDM\n");
+    return 2;
+  }
 
+  /* The high-ell power-law run has no checkpoint support limits. Match
+   * the wider reference band unless the user supplied endpoints. */
+  if (high_ell_likelihood && command->power_law && !command->k_min &&
+      !command->k_max) {
+    command->k_min = 7.e-6;
+    command->k_max = 1.27;
+  }
   /* Store checkpoint predictions by default. */
   if (!command->history_only && !command->c_scalar) {
     command->c_scalar = 1;
@@ -3165,9 +3231,19 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     command->solver.lmax = command->c_scalar ? lmax : 2600;
   }
   if (command->c_scalar) {
-    if (!command->lens_lmax)
-      command->lens_lmax = command->solver.lmax + 20;
-    if (!command->k_nodes)
+    int dense = high_ell_likelihood && !command->k_nodes && !command->omk;
+    if (!command->lens_lmax) {
+      command->lens_lmax = command->solver.lmax + CMB_LENS_ELL_PADDING;
+      if (dense && command->lens_lmax < 3000)
+	command->lens_lmax = 3000;
+    }
+    if (dense) {
+      command->acoustic_grid = 1;
+      command->lens_template = 1;
+      command->k_nodes = 2049;
+      if (!command->limber_phi_lmin)
+	command->limber_phi_lmin = 100;
+    } else if (!command->k_nodes)
       command->k_nodes = high_ell_likelihood ? 257 : 33;
   }
   if ((command->primordial_parameters && !command->power_law) ||
@@ -3668,7 +3744,8 @@ static int cmb_cli(int argc, char **argv)
 	      .tensor_normalization = CAMB_TENSOR_AMPLITUDE,
 	  },
       .w0 = -1.,
-      .workers = "1",
+      .workers = 1,
+      .vector_shear = 1.,
       .solver =
 	  {
 	      .cosmology = {accepted_constants.planck_baseline.hubble,
@@ -3790,6 +3867,11 @@ static int cmb_cli(int argc, char **argv)
     }
   }
   const cmb_c_projection_t projection = {
+      .workers = command.workers,
+      .limber_phi_lmin = command.limber_phi_lmin,
+      .acoustic_grid = command.acoustic_grid,
+      .lens_template = command.lens_template,
+      .print_lens_cross = command.print_lens_cross,
       .k_min = command.k_min,
       .k_max = command.k_max,
       .k_count = command.k_nodes,
@@ -3843,6 +3925,11 @@ static int cmb_cli(int argc, char **argv)
     if (command.solver.cosmology.temperature == 0.)
       command.solver.cosmology.temperature =
 	  accepted_constants.cmb_temperature_kelvin;
+    if (command.vectors) {
+      rc = cmb_print_vectors(&command.solver, NULL, command.vector_shear,
+			     command.magnetic_stress);
+      goto out_close;
+    }
     if (command.line_21cm) {
       rc = cmb_print_21cm(
 	  &command.solver, NULL, &command.primordial_power, &command.line,
@@ -3886,6 +3973,11 @@ static int cmb_cli(int argc, char **argv)
   }
   unlock_db(lock);
   lock = NO_LOCK;
+  if (command.vectors) {
+    rc = cmb_print_vectors(&command.solver, &primordial, command.vector_shear,
+			   command.magnetic_stress);
+    goto out_close;
+  }
   if (command.line_21cm) {
     rc = cmb_print_21cm(&command.solver, &primordial, NULL, &command.line,
 			command.cross_line.sigma > 0. ? &command.cross_line

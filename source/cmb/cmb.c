@@ -8,6 +8,7 @@
 #include <camb/camb_initial_power.h>
 #include <camb/camb_scalar_evolution.h>
 #include <camb/camb_tensor.h>
+#include <camb/camb_vector.h>
 #include <checkpoint_sha.h>
 #include <cmb/cmb.h>
 #include <camb/camb_21cm.h>
@@ -390,6 +391,65 @@ out_close:
   return rc;
 }
 
+static char *json_object(sqlite3 *db, const char *text);
+
+static int planck_components(sqlite3 *db, const cmb_options_t *options,
+			     const cmb_point_t *const spectra[2],
+			     double scores[2][4], double *nuisance)
+{
+  cmb_options_t calibrated = *options;
+
+  if (!options->planck_root || options->lmax > CMB_HIGH_MAX_ELL ||
+      (options->planck_low && options->lmax < PLANCK_LOW_MAX_MULTIPOLE) ||
+      (options->planck_plik && options->lmax < CMB_HIGH_MIN_ELL) ||
+      (options->planck_lensing && options->lmax < PLANCK_PR3_LENSING_LMAX) ||
+      (options->planck_plik &&
+       native_plik_scores(db, options, spectra, nuisance, scores)))
+    return 1;
+  if (options->planck_plik)
+    calibrated.a_planck = nuisance[PLANCK_PLIK_NUISANCE_COUNT - 1];
+  return (options->planck_low &&
+	  native_low_scores(&calibrated, spectra, scores)) ||
+	 (options->planck_lensing &&
+	  native_lensing_scores(&calibrated, spectra, scores));
+}
+
+int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
+			const cmb_point_t *gr, size_t count,
+			cmb_planck_loglike_t out[2])
+{
+  if (!options || !lqc || !gr || !out || options->lmax < 2 ||
+      count <= (size_t)options->lmax ||
+      !(options->planck_low || options->planck_lensing || options->planck_plik))
+    return 1;
+  sqlite3 *db = NULL;
+  int rc = 1;
+  char *json = NULL;
+  double scores[2][4] = {0}, nuisance[PLANCK_PLIK_NUISANCE_COUNT];
+  const cmb_point_t *spectra[] = {lqc, gr};
+  cmb_options_t settings = *options;
+  if (!settings.a_planck_set && settings.a_planck == 0.)
+    settings.a_planck = 1.;
+  if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+    goto done;
+  json = json_object(db, options->nuisance ? options->nuisance : "{}");
+  if (!json)
+    goto done;
+  settings.nuisance = json;
+  if (planck_components(db, &settings, spectra, scores, nuisance))
+    goto done;
+  for (size_t i = 0; i < 2; ++i) {
+    const double *s = scores[i];
+    out[i] = (cmb_planck_loglike_t){s[0], s[1], s[2], s[3],
+				    s[0] + s[1] + s[2] + s[3]};
+  }
+  rc = 0;
+done:
+  sqlite3_free(json);
+  sqlite3_close(db);
+  return rc;
+}
+
 /** Serialize the selected in-tree likelihood components and their sum. */
 static char *native_planck_scores(sqlite3 *db, const cmb_options_t *options,
 				  const cmb_point_t *const spectra[2])
@@ -398,26 +458,15 @@ static char *native_planck_scores(sqlite3 *db, const cmb_options_t *options,
   const int enabled[] = {options->planck_low, options->planck_low,
 			 options->planck_lensing, options->planck_plik};
   double scores[2][4] = {0}, nuisance[PLANCK_PLIK_NUISANCE_COUNT];
-  cmb_options_t calibrated = *options;
   char scope[48] = "planck-pr3";
-
-  if (!options->planck_root ||
-      (options->planck_plik &&
-       native_plik_scores(db, options, spectra, nuisance, scores)))
+  if (planck_components(db, options, spectra, scores, nuisance))
     return NULL;
-  if (options->planck_plik) {
-    calibrated.a_planck = nuisance[PLANCK_PLIK_NUISANCE_COUNT - 1];
+  if (options->planck_plik)
     strcat(scope, "-plik");
-  }
   if (options->planck_low)
     strcat(scope, "-low-tt-ee");
   if (options->planck_lensing)
     strcat(scope, "-lensing");
-  if ((options->planck_low &&
-       native_low_scores(&calibrated, spectra, scores)) ||
-      (options->planck_lensing &&
-       native_lensing_scores(&calibrated, spectra, scores)))
-    return NULL;
   sqlite3_str *json = sqlite3_str_new(db);
 
   sqlite3_str_appendf(json, "{\"likelihood_scope\":\"%s\",\"fixed_nuisance\":{",
@@ -555,6 +604,7 @@ static char *configuration_json(const char *source_run,
       return NULL;
     numerics = sqlite3_mprintf(
 	"\"k_min_mpc_inv\":%!.17g,\"k_max_mpc_inv\":%!.17g,\"k_nodes\":%d,"
+	"\"acoustic_grid\":%d,\"limber_phi_lmin\":%d,\"lens_template\":%d,"
 	"\"lens_lmax\":%d,\"tensors\":%d,\"halofit\":%d,\"log_agn_"
 	"temperature\":%!.17g,\"hmcode_baryon_concentration\":%!.17g,\"hmcode_"
 	"baryon_eta\":%!.17g,\"hmcode_baryon_eta_set\":%d,"
@@ -570,8 +620,9 @@ static char *configuration_json(const char *source_run,
 	"\"helium_reionization_start_z\":%!.17g,"
 	"\"external_nonlinear_grid_sha256\":\"%s\",\"scalar_initial\":%s,",
 	projection->k_min, projection->k_max, (int)projection->k_count,
-	projection->lens_lmax, projection->tensors, projection->halofit,
-	projection->feedback.log_agn_temperature,
+	projection->acoustic_grid, (int)projection->limber_phi_lmin,
+	projection->lens_template, projection->lens_lmax, projection->tensors,
+	projection->halofit, projection->feedback.log_agn_temperature,
 	projection->feedback.baryon_concentration,
 	projection->feedback.baryon_eta, projection->feedback.baryon_eta_set,
 	projection->feedback.min_kh, projection->feedback.min_kh_set, alens,
@@ -808,6 +859,35 @@ static void cmb_log_k_grid(double k_min, double k_max, size_t count, double *k)
 			    : exp(log_min + span * (double)i / (count - 1));
 }
 
+/* Use approximately uniform spacing in the Bessel phase k*chi_star
+ * across the acoustic peaks. Logarithmic wings resolve large scales and
+ * retain the short-wavelength lensing tail without extending that fine
+ * phase spacing indefinitely. The mapping is independent of node count
+ * so that doubling the number of intervals preserves all coarse nodes. */
+static int acoustic_k_grid(double k_min, double k_max, size_t count,
+			   double distance, int lmax, double *k)
+{
+  if (!(distance > 0.) || !isfinite(distance))
+    return 1;
+  double lower = fmin(k_max, fmax(k_min, 40. / distance));
+  double upper = fmax(lower, fmin(k_max, 1.5 * lmax / distance));
+  double left = 40. * log(lower / k_min);
+  double middle = distance * (upper - lower);
+  double right = 100. * log(k_max / upper);
+  k[0] = k_min;
+  for (size_t i = 1; i + 1 < count; ++i) {
+    double phase = (left + middle + right) * ((double)i / (count - 1));
+    if (phase < left)
+      k[i] = k_min * exp(phase / 40.);
+    else if (phase < left + middle)
+      k[i] = lower + (phase - left) / distance;
+    else
+      k[i] = upper * exp((phase - left - middle) / 100.);
+  }
+  k[count - 1] = k_max;
+  return 0;
+}
+
 /** Interpolate the supplied primordial spectra on a physical wavenumber grid. */
 static int sample_primordial_grid(const derived_primordial_t *primordial,
 				  size_t count, const double *k,
@@ -866,8 +946,8 @@ static int c_scalar_grid(const derived_primordial_t *primordial, double k_min,
   return sample_primordial_grid(primordial, count, k, power, tensors);
 }
 
-static void add_tensor_power(cmb_point_t *row, const angular_power_t *p,
-			     double scale)
+static void add_angular_power(cmb_point_t *row, const angular_power_t *p,
+			      double scale)
 {
   row->tt += p->tt * scale;
   row->ee += p->ee * scale;
@@ -896,8 +976,8 @@ static int add_c_tensors(const cmb_cosmology_t *cosmology,
 			  1. / cosmology->accuracy, spectra))
     goto out_free;
   for (size_t i = 0; i < count; ++i) {
-    add_tensor_power(lqc + ells[i], &spectra[i].lqc_cl, scale);
-    add_tensor_power(gr + ells[i], &spectra[i].gr_cl, scale);
+    add_angular_power(lqc + ells[i], &spectra[i].lqc_cl, scale);
+    add_angular_power(gr + ells[i], &spectra[i].gr_cl, scale);
   }
   rc = 0;
 out_free:
@@ -1526,7 +1606,7 @@ out:
 static int project_c_scalar(const cmb_options_t *options,
 			    const derived_primordial_t *primordial,
 			    cmb_point_t *rows, cmb_point_t *gr,
-			    size_t *mode_count)
+			    size_t *mode_count, camb_lensing_cross_t *cross)
 {
   if (!options || !options->c_projection)
     return 1;
@@ -1558,6 +1638,11 @@ static int project_c_scalar(const cmb_options_t *options,
   if (cmb_spectra_history(options, projection->omk, projection->w0,
 			  projection->wa, &history))
     goto out_free;
+  history.limber_phi_lmin = projection->limber_phi_lmin;
+  if (history.limber_phi_lmin == 1 ||
+      history.limber_phi_lmin > ANGULAR_GRID_MAX_ELL ||
+      (projection->acoustic_grid && history.spatial_curvature != 0.))
+    goto out_free;
   curvature = history.spatial_curvature;
   if (curvature > 0.) {
     k_count =
@@ -1585,6 +1670,10 @@ static int project_c_scalar(const cmb_options_t *options,
 
       k[i] = sqrt(curvature) * sqrt((nu - 1.) * (nu + 1.));
     }
+  } else if (projection->acoustic_grid) {
+    if (acoustic_k_grid(k_min, k_max, k_count,
+			history.recombination_distance_star_mpc, input_lmax, k))
+      goto out_free;
   } else {
     cmb_log_k_grid(k_min, k_max, k_count, k);
   }
@@ -1597,11 +1686,14 @@ static int project_c_scalar(const cmb_options_t *options,
 				nonlinear_epoch_count))
     goto out_free;
   double step = 1. / cosmology->accuracy;
-  int failed = camb_scalar_lensed_initial(
+  int failed = camb_scalar_lensed_parallel(
       cosmology, &history, k, power, k_count, input_lmax, output_lmax, step, 0,
       projection->lensing_amplitude_set ? projection->lensing_amplitude : 1.,
       epochs, nonlinear_epoch_count, projection->halofit, projection->feedback,
-      external, options->scalar_initial, rows, gr);
+      external, options->scalar_initial, rows, gr,
+      (camb_scalar_run_t){.workers = projection->workers,
+			  .cross = cross,
+			  .lens_template = projection->lens_template});
   if (failed)
     goto out_free;
   if (tensors &&
@@ -1625,7 +1717,76 @@ int cmb_project_c_scalar(const cmb_options_t *options,
 			 const derived_primordial_t *primordial,
 			 cmb_point_t *rows, cmb_point_t *gr)
 {
-  return project_c_scalar(options, primordial, rows, gr, NULL);
+  return project_c_scalar(options, primordial, rows, gr, NULL, NULL);
+}
+
+int cmb_print_vectors(const cmb_options_t *options,
+		      const derived_primordial_t *primordial, double shear,
+		      double stress)
+{
+  if (!options || !options->c_projection || options->lmax < 2 ||
+      options->lmax > ANGULAR_GRID_MAX_ELL ||
+      options->cosmology.sum_mnu != 0. || !isfinite(shear) || !isfinite(stress))
+    return 1;
+  const cmb_c_projection_t *p = options->c_projection;
+  size_t n = p->k_count, count = (size_t)options->lmax - 1;
+  if (p->omk || p->w0 != -1. || p->wa || p->tensors || p->halofit ||
+      p->external_nonlinear ||
+      (primordial && (!primordial->rows || primordial->node_count < 2)) ||
+      p->lensing_amplitude_set || options->scalar_initial ||
+      options->planck_low || options->planck_lensing || options->planck_plik ||
+      !!p->power_law == !!primordial || n < 3 || !(n % 2) ||
+      n > ANGULAR_GRID_MAX_NODES || !(p->k_min > 0. && p->k_max > p->k_min))
+    return 1;
+  cmb_history_t history = {0};
+  double *k = malloc(n * sizeof *k);
+  transfer_power_t *power = malloc(n * sizeof *power);
+  camb_vector_power_t *vectors = malloc(n * sizeof *vectors);
+  int *ells = malloc(count * sizeof *ells);
+  angular_result_t *spectra = malloc(count * sizeof *spectra);
+  cmb_point_t *rows = calloc(2 * count, sizeof *rows);
+  int rc = 1;
+  if (!k || !power || !vectors || !ells || !spectra || !rows ||
+      cmb_spectra_history(options, 0., p->w0, p->wa, &history))
+    goto out;
+  if (p->power_law
+	  ? power_law_grid(p->power_law, p->k_min, p->k_max, n, k, power)
+	  : c_scalar_grid(primordial, p->k_min, p->k_max, n, k, power, 0))
+    goto out;
+  /* GetInitPowerArrayVec in CAMB 1.6.6 uses ScalarPower(k). */
+  for (size_t i = 0; i < n; ++i)
+    vectors[i] = (camb_vector_power_t){power[i].scalar, power[i].gr_scalar};
+  for (size_t i = 0; i < count; ++i)
+    ells[i] = (int)i + 2;
+  if (camb_vector_spectra(&options->cosmology, &history, ells, count, k,
+			  vectors, n, shear, stress,
+			  1. / options->cosmology.accuracy, spectra))
+    goto out;
+  double scale = options->cosmology.temperature *
+		 accepted_constants.units.microkelvin_per_kelvin;
+  for (size_t i = 0; i < count; ++i) {
+    add_angular_power(rows + i, &spectra[i].lqc_cl, scale * scale);
+    add_angular_power(rows + count + i, &spectra[i].gr_cl, scale * scale);
+  }
+  printf("{\"event\":\"cmb_vectors\",\"rows\":%d,\"lmax\":%d,\"k_nodes\":%d,"
+	 "\"k_min_mpc_inv\":%.17g,\"k_max_mpc_inv\":%.17g,\"shear\":%.17g,"
+	 "\"magnetic_stress\":%.17g,\"primordial_model\":\"%s\"}\n",
+	 (int)(2 * count), options->lmax, (int)n, p->k_min, p->k_max, shear,
+	 stress, p->power_law ? "power-law" : "checkpoint");
+  rc = options->print_points
+	   ? print_cmb_points(options->lmax, rows, rows + count)
+	   : (fflush(stdout) || ferror(stdout));
+out:
+  if (rc)
+    fprintf(stderr, "Cannot project compensated vector modes\n");
+  free(rows);
+  free(spectra);
+  free(ells);
+  free(vectors);
+  free(power);
+  free(k);
+  cmb_history_release(&history);
+  return rc;
 }
 
 int cmb_print_c_scalar(const cmb_options_t *options,
@@ -1643,6 +1804,7 @@ int cmb_print_c_scalar(const cmb_options_t *options,
     return 1;
   cmb_point_t *gr = rows + count;
   size_t mode_count;
+  camb_lensing_cross_t *cross = NULL;
   sqlite3 *db = NULL;
   char *scores = NULL, *nuisance = NULL;
   int rc = 1;
@@ -1650,7 +1812,12 @@ int cmb_print_c_scalar(const cmb_options_t *options,
     if (sqlite3_open(":memory:", &db) != SQLITE_OK)
       goto out_free;
   }
-  if (project_c_scalar(options, primordial, rows, gr, &mode_count)) {
+  if (projection->print_lens_cross) {
+    cross = malloc(count * sizeof *cross);
+    if (!cross)
+      goto out_free;
+  }
+  if (project_c_scalar(options, primordial, rows, gr, &mode_count, cross)) {
     fprintf(stderr, "C scalar CMB projection failed for the supplied band\n");
     goto out_free;
   }
@@ -1676,13 +1843,14 @@ int cmb_print_c_scalar(const cmb_options_t *options,
   json = sqlite3_mprintf(
       "{\"event\":\"cmb_c_scalar\",\"rows\":%d,\"k_min_mpc_inv\":%!.17g,"
       "\"k_max_mpc_inv\":%!.17g,\"k_nodes\":%d,\"lens_lmax\":%d,\"lmax\":"
-      "%d,"
+      "%d,\"acoustic_grid\":%d,\"limber_phi_lmin\":%d,\"lens_template\":%d,"
       "\"unlensed_tensors\":%s,\"lensing_model\":\"%s\",\"alens\":%!.17g,"
       "\"omk\":%!.17g,\"dark_energy_w0\":%!.17g,\"dark_energy_wa\":%!.17g,"
       "\"primordial_model\":\"%s\",\"primordial_record_sha256\":%s}",
       2 * (output_lmax - 1), projection->k_min, projection->k_max,
       (int)mode_count, projection->lens_lmax, output_lmax,
-      projection->tensors ? "true" : "false",
+      projection->acoustic_grid, (int)projection->limber_phi_lmin,
+      projection->lens_template, projection->tensors ? "true" : "false",
       projection->external_nonlinear ? "external-ratio"
 				     : halofit_label(projection->halofit),
       projection->lensing_amplitude_set ? projection->lensing_amplitude : 1.,
@@ -1695,9 +1863,17 @@ int cmb_print_c_scalar(const cmb_options_t *options,
   sqlite3_free(json);
   if (scores)
     puts(scores);
+  if (cross)
+    for (int ell = 2; ell <= output_lmax; ++ell)
+      printf("{\"event\":\"cmb_lens_cross\",\"ell\":%d,"
+	     "\"lqc_phi_t\":%.17g,\"lqc_phi_e\":%.17g,"
+	     "\"gr_phi_t\":%.17g,\"gr_phi_e\":%.17g}\n",
+	     ell, cross[ell].lqc_phi_t, cross[ell].lqc_phi_e,
+	     cross[ell].gr_phi_t, cross[ell].gr_phi_e);
   rc = options->print_points ? print_cmb_points(output_lmax, rows + 2, gr + 2)
 			     : (fflush(stdout) || ferror(stdout));
 out_free:
+  free(cross);
   sqlite3_free(scores);
   sqlite3_free(nuisance);
   sqlite3_close(db);

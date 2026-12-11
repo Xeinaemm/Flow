@@ -114,9 +114,20 @@ static void correlation_add(const struct lens_kernel *r, int ell, double x,
 				(.5 * spin2 + iso_p_dot * iso_dot) * r->d20));
 }
 
-int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
-		     int input_lmax, int output_lmax, size_t angular_steps,
-		     angular_power_t *output)
+/* CorrFuncFullSky uses Max_l - lensed_convolution_margin + 750. */
+enum { template_extension = 650 };
+static const struct {
+  double tt, ee, te, pp;
+} high_l[] = {
+#include "high_l_template.inc"
+};
+_Static_assert(sizeof high_l / sizeof high_l[0] >=
+		   CMB_HIGH_MAX_ELL + template_extension - 1,
+	       "Insufficient lensing template support");
+
+static int lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
+		       int input_lmax, int output_lmax, size_t angular_steps,
+		       angular_power_t *output, int extrapolate)
 {
   struct lens_kernel *kernel;
   int rc = 1;
@@ -126,17 +137,18 @@ int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
       output_lmax < 2 || output_lmax > input_lmax ||
       input_lmax > CMB_HIGH_MAX_ELL)
     return 1;
+  int last = input_lmax + (extrapolate ? template_extension : 0);
   if (!angular_steps)
     angular_steps =
-	(size_t)input_lmax *
+	(size_t)last *
 	    policy_constants.camb_numerical.default_angular_step_factor +
 	policy_constants.camb_numerical.default_angular_step_offset;
   if (angular_steps <
-	  (size_t)input_lmax *
+	  (size_t)last *
 	      policy_constants.camb_numerical.min_angular_step_factor ||
       angular_steps > policy_constants.camb_numerical.max_angular_steps)
     return 1;
-  kernel = calloc((size_t)input_lmax + 1, sizeof *kernel);
+  kernel = calloc((size_t)last + 1, sizeof *kernel);
   if (!kernel)
     return 1;
   for (int ell = 2; ell <= input_lmax; ++ell) {
@@ -156,6 +168,29 @@ int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
     r->ee = weight * p->ee;
     r->te = weight * p->te;
   }
+  if (extrapolate) {
+    /* Templates hold D_l for primary fields and [l(l+1)]^2 C_l / 2pi
+     * for the potential. Normalize all primary channels to the final TT. */
+    double ll = input_lmax * (input_lmax + 1.);
+    double primary = ll * unlensed[input_lmax].tt / high_l[input_lmax - 2].tt;
+    double potential =
+	ll * ll * phi_phi[input_lmax] / high_l[input_lmax - 2].pp;
+    if (!isfinite(primary) || !isfinite(potential))
+      goto out_free;
+    for (int ell = input_lmax + 1; ell <= last; ++ell) {
+      struct lens_kernel *r = kernel + ell;
+      r->ell_factor = ell * (ell + 1.);
+      r->spin_factor = (ell - 1.) * (ell + 2.);
+      r->spin_root = sqrt(r->ell_factor * r->spin_factor);
+      double weight = (2. * ell + 1.) / (4. * pi * r->ell_factor);
+      r->tt = weight * primary * high_l[ell - 2].tt;
+      r->ee = weight * primary * high_l[ell - 2].ee;
+      r->te = weight * primary * high_l[ell - 2].te;
+      r->deflection = weight * potential * high_l[ell - 2].pp;
+    }
+    if (kernel[input_lmax + 1].deflection > 1e-7)
+      goto out_free;
+  }
   for (int ell = 0; ell <= output_lmax; ++ell)
     output[ell] = (angular_power_t){0};
   dtheta = pi / angular_steps;
@@ -164,9 +199,8 @@ int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
     double variance, quadrupole, weight = dtheta * (2. * pi) * sn;
     struct correlations corr = {0};
 
-    angular_kernels(kernel, input_lmax, theta, x, sn * sn, &variance,
-		    &quadrupole);
-    for (int ell = 2; ell <= input_lmax; ++ell)
+    angular_kernels(kernel, last, theta, x, sn * sn, &variance, &quadrupole);
+    for (int ell = 2; ell <= last; ++ell)
       correlation_add(kernel + ell, ell, x, sn, variance, quadrupole, &corr);
     for (int ell = 2; ell <= output_lmax; ++ell) {
       const struct lens_kernel *r = kernel + ell;
@@ -191,4 +225,21 @@ int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
 out_free:
   free(kernel);
   return rc;
+}
+
+int camb_lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
+		     int input_lmax, int output_lmax, size_t angular_steps,
+		     angular_power_t *output)
+{
+  return lens_scalar(unlensed, phi_phi, input_lmax, output_lmax, angular_steps,
+		     output, 0);
+}
+
+int camb_lens_scalar_template(const angular_power_t *unlensed,
+			      const double *phi_phi, int input_lmax,
+			      int output_lmax, size_t angular_steps,
+			      angular_power_t *output)
+{
+  return lens_scalar(unlensed, phi_phi, input_lmax, output_lmax, angular_steps,
+		     output, 1);
 }

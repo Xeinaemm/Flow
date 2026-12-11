@@ -6,6 +6,7 @@
 #include <camb/camb_integrator.h>
 #include <camb/camb_hmcode.h>
 #include <camb/camb_matter.h>
+#include <camb/camb_flat_projection.h>
 #include <constants.h>
 #include <limits.h>
 #include <float.h>
@@ -36,10 +37,10 @@ int camb_matter_transfer(const cmb_history_t *history, size_t index, double k,
     double massless = point->rho_gamma * history->summary.omega_nu_massless /
 		      history->summary.omega_gamma;
     double relativistic_massive =
-	point->rho_gamma * equation_neutrino_photon_density_ratio();
+	point->rho_gamma * history->massive_per_photon;
 
     massive_density = point->rho_nu - massless;
-    if (!(massive_density > 0.))
+    if (!(massive_density > 0.) || !(relativistic_massive > 0.))
       return 1;
     massive_perturbation = relativistic_massive * sample->massive.density;
   }
@@ -383,9 +384,15 @@ int camb_project_nonlinear_weyl_grid(
       return 1;
     identical &= growth[j].lqc == growth[j].gr;
   }
-  for (size_t j = 0; j < ell_count; ++j)
-    if (ells[j] < 2)
+  /* For a few orders the per-ell recurrence is cheaper and retains the
+   * single-transfer summation order. */
+  int flat_band =
+      curvature == 0. && ell_count >= 8 && ell_count < ANGULAR_GRID_MAX_ELL;
+  for (size_t j = 0; j < ell_count; ++j) {
+    if (ells[j] < 2 || ells[j] > ANGULAR_GRID_MAX_ELL)
       return 1;
+    flat_band &= (size_t)ells[j] == j + 2;
+  }
   values = malloc((2 * epoch_count + history->count) * sizeof *values);
   if (!values)
     return 1;
@@ -416,6 +423,16 @@ int camb_project_nonlinear_weyl_grid(
     camb_power_table_free(spline);
     if (failed)
       goto out_free;
+    if (flat_band) {
+      if (camb_project_flat_band(history, k, NULL, NULL, scaled_weyl,
+				 last_scattering, ells[ell_count - 1], NULL,
+				 out, stride, gr))
+	goto out_free;
+      if (identical)
+	for (size_t j = 0; j < ell_count; ++j)
+	  out[j * stride].gr = out[j * stride].lqc;
+      continue;
+    }
     for (size_t j = 0; j < ell_count; ++j) {
       camb_matter_amplitude_t *row = out + j * stride;
       if (curvature > 0. && nu <= ells[j]) {

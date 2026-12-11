@@ -1,3 +1,4 @@
+#include <camb/camb_flat_projection.h>
 #include <camb/camb_external_nonlinear.h>
 #include <equations.h>
 #include <camb/camb_integrator.h>
@@ -9,18 +10,20 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <threads.h>
 
 enum {
   matter_size = 4,
   hierarchy_size = CAMB_PHOTON_MULTIPOLE_COUNT,
-  polarization_size = hierarchy_size - 2,
   momentum_count = 3,
-  photon_offset = matter_size,
-  polarization_offset = photon_offset + hierarchy_size,
-  massless_offset = polarization_offset + polarization_size,
+  massless_offset = matter_size,
   massive_offset = massless_offset + hierarchy_size,
   dark_energy_offset = massive_offset + momentum_count * hierarchy_size,
-  state_size = dark_energy_offset + 2,
+  photon_offset = dark_energy_offset + 2,
+  /* At boost 3 the reionization hierarchy reaches ell=96 for temperature
+   * and ell=48 for polarization. E starts at ell=2. */
+  max_state_size = photon_offset + 97 + 47,
 };
 
 struct evolution {
@@ -29,7 +32,35 @@ struct evolution {
   camb_neutrino_node_t nodes[momentum_count];
   int tight, dark_energy_ppf;
   size_t multipoles;
+  size_t photons, polarization, state_size;
 };
+
+/* CAMB GaugeInterface_EvolveScal hierarchy selection for accurate
+ * polarization and reionization. Retain at least the standard Flow
+ * hierarchy so callers requesting the first 17 photon moments still
+ * receive evolved values. Closed harmonics stop at ell = nu-1. */
+static void photon_hierarchy(struct evolution *e, double boost)
+{
+  double curvature = e->history->spatial_curvature;
+  double q = sqrt(fmax(0., e->k * e->k + curvature));
+  boost = fmin(3., fmax(1., boost));
+  double temperature = round(11. * boost), polarization = temperature;
+  if (q < .05) {
+    double base = fmax(3., round(fmin(8., round(600. * q)) * boost));
+    temperature = 4. * base;
+    polarization = 2. * base;
+  }
+  temperature = fmax(hierarchy_size - 1, temperature);
+  polarization = fmax(hierarchy_size - 1, polarization);
+  if (curvature > 0.) {
+    double last = round(q / sqrt(curvature)) - 1.;
+    temperature = fmin(temperature, last);
+    polarization = fmin(polarization, last);
+  }
+  e->photons = (size_t)temperature + 1;
+  e->polarization = (size_t)polarization - 1;
+  e->state_size = photon_offset + e->photons + e->polarization;
+}
 
 struct coefficients {
   camb_scalar_background_t background;
@@ -130,8 +161,6 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
 			     NULL, NULL, e->mass, c.a,
 			     c.background.conformal_hubble, &massive))
       return 1;
-    /* The history follows one neutrino at the standard temperature.
-		 */
     normalization = c.background.photon_density * e->massive_per_photon;
     additional.density = normalization * massive.density;
     additional.flux = normalization * massive.flux;
@@ -181,11 +210,12 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
     additional.flux +=
 	c.dark_energy_density * (1. + c.w) * y[dark_energy_offset + 1];
   }
-  for (size_t j = 0; j < state_size; ++j)
+  size_t polarization_offset = photon_offset + e->photons;
+  for (size_t j = 0; j < e->state_size; ++j)
     dy[j] = 0.;
   if (camb_scalar_rhs(&mode, &c.background, &matter, &additional,
-		      y + photon_offset, e->tight ? 2 : e->multipoles,
-		      y + polarization_offset, e->tight ? 0 : e->multipoles - 2,
+		      y + photon_offset, e->tight ? 2 : e->photons,
+		      y + polarization_offset, e->tight ? 0 : e->polarization,
 		      y + massless_offset, e->multipoles, e->tight, 0,
 		      &matter_dot, &metric, dy + photon_offset,
 		      dy + polarization_offset, dy + massless_offset))
@@ -271,7 +301,7 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
 		     y[massless_offset + 2]},
     };
   }
-  for (size_t j = 0; j < state_size; ++j)
+  for (size_t j = 0; j < e->state_size; ++j)
     if (!isfinite(dy[j]))
       return 1;
   return 0;
@@ -291,7 +321,7 @@ static int integrate_interval(const struct evolution *e, size_t index,
   double rate = fmax(e->k, 1. / eta);
   struct coefficients left = coefficients(e, index, 0.);
   struct coefficients right = coefficients(e, index, 1.);
-  double scratch[5 * state_size];
+  double scratch[5 * max_state_size];
 
   if (e->dark_energy_ppf) {
     double h = fmin(left.background.conformal_hubble,
@@ -324,17 +354,17 @@ static int integrate_interval(const struct evolution *e, size_t index,
   return camb_rk4_cell(cell_rhs, e, index, span,
 		       policy_constants.camb_numerical.rk4_step_fraction *
 			   step_scale / rate,
-		       state_size, y, scratch);
+		       e->state_size, y, scratch);
 }
 
 static void store_photons(const camb_scalar_sample_t *sample,
-			  const double *state, int tight, size_t count,
-			  double *photon)
+			  const double *state, const struct evolution *e,
+			  size_t count, double *photon)
 {
   for (size_t ell = 0; ell < count; ++ell)
-    photon[ell] = ell < 3 ? sample->photon[ell]
-		  : tight ? 0.
-			  : state[photon_offset + ell];
+    photon[ell] = ell < 3			  ? sample->photon[ell]
+		  : e->tight || ell >= e->photons ? 0.
+						  : state[photon_offset + ell];
 }
 
 static int scalar_evolve(const cmb_cosmology_t *cosmology,
@@ -348,7 +378,7 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
       .history = history, .k = k, .tight = 2, .multipoles = hierarchy_size};
   camb_scalar_initial_t initial;
   camb_neutrino_mode_t mode = {k, 0., 0.};
-  double y[state_size] = {0}, scratch[state_size];
+  double y[max_state_size] = {0}, scratch[max_state_size];
   double radiation, matter, eta0, massive_rel, neutrino_rel;
 
   if (!history || !history->background || !history->thermo ||
@@ -375,6 +405,8 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
     if (integer < hierarchy_size)
       e.multipoles = (size_t)integer;
   }
+  photon_hierarchy(&e, cosmology->accuracy);
+  size_t polarization_offset = photon_offset + e.photons;
   eta0 = history->background[0].eta;
   if (!(eta0 > 0.) ||
       k * eta0 > policy_constants.camb_numerical.max_today_k_eta)
@@ -393,13 +425,12 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
        (meters_per_km * meters_per_km)) *
       (1. - accepted_constants.cosmology.helium_electron_nucleon_factor *
 		cosmology->helium_y);
-  if (cosmology->sum_mnu > 0.) {
-    e.mass = cosmology->sum_mnu / history->summary.neutrino_temperature_ev;
+  if (history->neutrino_mass_ratio > 0.) {
+    e.mass = history->neutrino_mass_ratio;
     if (!isfinite(e.mass) || camb_neutrino_rule(1., e.nodes, momentum_count))
       return 1;
   }
-  e.massive_per_photon =
-      e.mass > 0. ? equation_neutrino_photon_density_ratio() : 0.;
+  e.massive_per_photon = history->massive_per_photon;
   massive_rel = history->summary.omega_gamma * e.massive_per_photon;
   neutrino_rel = history->summary.omega_nu_massless + massive_rel;
   radiation = neutrino_rel + history->summary.omega_gamma;
@@ -422,32 +453,39 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
     for (size_t q = 0; q < momentum_count; ++q)
       y[massive_offset + q * hierarchy_size + j] = initial.massless[j];
   }
+  /* CAMB's second-order tight coupling ends when the mean free path
+   * becomes appreciable on either the wave or conformal time scale.
+   * The latter condition matters for modes outside the sound horizon. */
+  double release_opacity =
+      policy_constants.camb_numerical.tight_coupling_opacity_factor * k;
+  if (k * history->background[history->count - 1].eta > 500.)
+    release_opacity *= fmax(1., cosmology->accuracy) / (5. * .65);
   for (size_t i = 0; i + 1 < history->count; ++i) {
     if (rhs(&e, i, 0., y, scratch, samples + i))
       return 1;
     if (photon)
-      store_photons(samples + i, y, e.tight, photon_count,
+      store_photons(samples + i, y, &e, photon_count,
 		    photon + i * photon_count);
     double opacity = history->thermo[i].opacity_mpc_inv;
-    double hubble = history->background[i].conformal_hubble;
-
     if (e.tight &&
-	opacity <
-	    policy_constants.camb_numerical.tight_coupling_opacity_factor *
-		fmax(k, hubble)) {
+	(opacity < release_opacity ||
+	 opacity * history->background[i].eta <
+	     policy_constants.camb_numerical.tight_coupling_eta_factor)) {
       struct coefficients c = coefficients(&e, i, 0.);
       double rate = k / opacity;
       double slope = (c.background.opacity_dot / opacity) / opacity;
       double pig_dot = samples[i].metric.photon_quadrupole_dot;
       y[photon_offset + 2] = samples[i].metric.photon_quadrupole;
       y[polarization_offset] = samples[i].polarization_e2;
-      y[photon_offset + 3] =
-	  3. / 7. * rate *
-	  ((1. + slope) * y[photon_offset + 2] - pig_dot / opacity);
-      y[polarization_offset + 1] =
-	  3. / 7. * rate *
-	  ((1. + slope) * y[polarization_offset] -
-	   .25 * (1. + 2.5 * slope) * pig_dot / opacity);
+      if (e.photons > 3)
+	y[photon_offset + 3] =
+	    3. / 7. * rate *
+	    ((1. + slope) * y[photon_offset + 2] - pig_dot / opacity);
+      if (e.polarization > 1)
+	y[polarization_offset + 1] =
+	    3. / 7. * rate *
+	    ((1. + slope) * y[polarization_offset] -
+	     .25 * (1. + 2.5 * slope) * pig_dot / opacity);
       e.tight = 0;
     }
     if (integrate_interval(&e, i, step_scale, y))
@@ -457,7 +495,7 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
   if (rhs(&e, last - 1, 1., y, scratch, samples + last))
     return 1;
   if (photon)
-    store_photons(samples + last, y, e.tight, photon_count,
+    store_photons(samples + last, y, &e, photon_count,
 		  photon + last * photon_count);
   return 0;
 }
@@ -644,6 +682,236 @@ static int integrate_scalar_modes(const cosmology_t *cosmology, int ell,
   return 0;
 }
 
+/* Each worker owns a strided subset of k columns and private evolution
+ * scratch. Integration over k always runs in the original order. */
+struct mode_job {
+  const cmb_cosmology_t *cosmology;
+  const cmb_history_t *history;
+  const camb_scalar_initial_condition_t *condition;
+  const transfer_power_t *power;
+  const double *k, *q, *dq;
+  const int *ells;
+  const size_t *epochs;
+  size_t k_count, ell_count, epoch_count, first, stride;
+  double step_scale, last_scattering;
+  transfer_node_t *nodes;
+  camb_matter_power_t *linear;
+  camb_matter_amplitude_t *lens_transfers;
+  camb_matter_amplitude_t *growth;
+  camb_halofit_version_t version;
+  camb_hmcode_feedback_t feedback;
+  double scalar_index;
+  double *weyl;
+};
+
+/* Each nonlinear fit needs the entire k axis at one redshift. Partition
+ * the epoch rows only after all evolution columns have finished. */
+static int nonlinear_epochs(void *context)
+{
+  const struct mode_job *job = context;
+  for (size_t j = job->first; j < job->epoch_count; j += job->stride) {
+    size_t offset = j * job->k_count;
+    if (camb_matter_lensing_growth(
+	    job->cosmology, job->history, job->epochs + j, 1, job->k,
+	    job->k_count, job->linear + offset, job->version, job->scalar_index,
+	    job->feedback, job->growth + offset))
+      return 1;
+  }
+  return 0;
+}
+
+static int nonlinear_modes(void *context)
+{
+  const struct mode_job *job = context;
+  camb_matter_amplitude_t *column = malloc(job->epoch_count * sizeof *column);
+  if (!column)
+    return 1;
+  for (size_t i = job->first; i < job->k_count; i += job->stride) {
+    for (size_t j = 0; j < job->epoch_count; ++j)
+      column[j] = job->growth[j * job->k_count + i];
+    if (camb_project_nonlinear_weyl_grid(
+	    job->history, job->ells, job->ell_count, job->k[i],
+	    job->last_scattering, job->weyl + i * job->history->count,
+	    job->epochs, column, job->epoch_count, job->lens_transfers + i,
+	    job->k_count)) {
+      free(column);
+      return 1;
+    }
+  }
+  free(column);
+  return 0;
+}
+
+static int project_modes(void *context)
+{
+  const struct mode_job *job = context;
+  const cmb_history_t *history = job->history;
+  const double *k = job->k;
+  const int *ells = job->ells;
+  const size_t *epochs = job->epochs;
+  size_t k_count = job->k_count, ell_count = job->ell_count,
+	 epoch_count = job->epoch_count;
+  double last_scattering = job->last_scattering;
+  camb_matter_amplitude_t *lens_transfers = job->lens_transfers;
+  int rc = 1;
+  const cmb_cosmology_t *cosmology = job->cosmology;
+  const camb_scalar_initial_condition_t *condition = job->condition;
+  const transfer_power_t *power = job->power;
+  const double *q = job->q, *dq = job->dq;
+  double curvature = history->spatial_curvature, step_scale = job->step_scale;
+  transfer_node_t *nodes = job->nodes;
+  camb_matter_power_t *linear = job->linear;
+  camb_scalar_sample_t *samples = calloc(history->count, sizeof *samples);
+  scalar_temperature_terms_t *temperature =
+      calloc(history->count, sizeof *temperature);
+  double *polter = calloc(history->count, sizeof *polter);
+  double *local_weyl = lens_transfers && !epochs
+			   ? malloc(history->count * sizeof *local_weyl)
+			   : NULL;
+  if (!samples || !temperature || !polter ||
+      (lens_transfers && !epochs && !local_weyl))
+    goto out_free;
+  for (size_t i = job->first; i < k_count; i += job->stride) {
+    if (camb_scalar_evolve_initial(cosmology, history, k[i], condition,
+				   step_scale, samples) ||
+	camb_scalar_sources(history, k[i], samples, temperature, polter))
+      goto out_free;
+    double *weyl = epochs ? job->weyl + i * history->count : local_weyl;
+    if (lens_transfers)
+      for (size_t j = 0; j < history->count; ++j)
+	weyl[j] = samples[j].weyl;
+    if (linear) {
+      double normalization = equation_dimensional_power_factor(k[i]);
+      for (size_t j = 0; j < epoch_count; ++j) {
+	camb_matter_transfer_t transfer;
+	if (camb_matter_transfer(history, epochs[j], k[i], samples + epochs[j],
+				 &transfer))
+	  goto out_free;
+	double total = normalization * transfer.total * transfer.total;
+	double cold =
+	    normalization * transfer.non_neutrino * transfer.non_neutrino;
+	linear[j * k_count + i] =
+	    (camb_matter_power_t){.total = total * power[i].scalar,
+				  .gr_total = total * power[i].gr_scalar,
+				  .non_neutrino = cold * power[i].scalar,
+				  .gr_non_neutrino = cold * power[i].gr_scalar};
+      }
+    }
+    if (!curvature && ells[ell_count - 1] == (int)ell_count + 1) {
+      if (camb_project_flat_band(
+	      history, k[i], temperature, polter, weyl, last_scattering,
+	      ells[ell_count - 1], nodes + i,
+	      lens_transfers && !epochs ? lens_transfers + i : NULL, k_count,
+	      0))
+	goto out_free;
+      continue;
+    }
+    for (size_t j = 0; j < ell_count; ++j) {
+      transfer_node_t *node = nodes + j * k_count + i;
+      double mode = q ? q[i] : k[i];
+
+      if (curvature > 0. && round(mode / dq[i]) <= ells[j])
+	continue;
+      if (cmb_temperature_transfer_curved((unsigned)ells[j], mode, curvature,
+					  history, temperature, history->count,
+					  &node->scalar_t) ||
+	  cmb_polarization_transfer_curved((unsigned)ells[j], mode, curvature,
+					   history, polter, history->count,
+					   &node->scalar_e))
+	goto out_free;
+      if (lens_transfers && !epochs &&
+	  cmb_lensing_transfer_curved(
+	      (unsigned)ells[j], mode, curvature, history, last_scattering,
+	      weyl, history->count, &lens_transfers[j * k_count + i].lqc))
+	goto out_free;
+    }
+  }
+
+  rc = 0;
+out_free:
+  free(local_weyl);
+  free(polter);
+  free(temperature);
+  free(samples);
+  return rc;
+}
+
+static int run_stage(struct mode_job *job, unsigned workers, size_t count,
+		     thrd_start_t stage)
+{
+  if (workers > count)
+    workers = (unsigned)count;
+  if (workers <= 1) {
+    job->stride = 1;
+    return stage(job);
+  }
+  if (workers > policy_constants.resource.workers)
+    return 1;
+  struct mode_job *jobs = malloc(workers * sizeof *jobs);
+  thrd_t *threads = malloc((workers - 1) * sizeof *threads);
+  int failed = 0;
+  if (!jobs || !threads) {
+    free(jobs);
+    free(threads);
+    return 1;
+  }
+  job->stride = workers;
+  unsigned started = 0;
+  for (unsigned i = 1; i < workers; ++i) {
+    jobs[i] = *job;
+    jobs[i].first = i;
+    if (thrd_create(threads + started, stage, jobs + i) != thrd_success) {
+      failed = 1;
+      break;
+    }
+    ++started;
+  }
+  if (!failed)
+    failed = stage(job);
+  for (unsigned i = 0; i < started; ++i) {
+    int status;
+    if (thrd_join(threads[i], &status) != thrd_success || status)
+      failed = 1;
+  }
+  free(threads);
+  free(jobs);
+  return failed;
+}
+
+/* CAMB CalcScalCls cross terms use the unlensed primary transfers.
+ * All mode axes and amplitudes have been checked by the auto quadrature.
+ * Compensated summation matters for the oscillatory signed cross powers. */
+static int potential_cross(const transfer_node_t *primary,
+			   const camb_matter_amplitude_t *lens,
+			   const transfer_power_t *power, const double *k,
+			   const double *q, const double *dq, size_t count,
+			   int nonlinear, camb_lensing_cross_t *out)
+{
+  double sum[4] = {0}, correction[4] = {0};
+  for (size_t i = 0; i < count; ++i) {
+    size_t left = i ? i - 1 : i, right = i + 1 < count ? i + 1 : i;
+    double weight = q ? (q[i] / k[i]) * (dq[i] / k[i])
+		      : .5 * (log(k[right]) - log(k[left]));
+    double lqc = power[i].scalar * lens[i].lqc;
+    double gr = power[i].gr_scalar * (nonlinear ? lens[i].gr : lens[i].lqc);
+    double terms[] = {lqc * primary[i].scalar_t, lqc * primary[i].scalar_e,
+		      gr * primary[i].scalar_t, gr * primary[i].scalar_e};
+    for (size_t j = 0; j < 4; ++j) {
+      double y = weight * terms[j] - correction[j];
+      double next = sum[j] + y;
+      correction[j] = (next - sum[j]) - y;
+      sum[j] = next;
+    }
+  }
+  for (size_t j = 0; j < 4; ++j) {
+    sum[j] *= 4. * pi;
+    if (!isfinite(sum[j]))
+      return 1;
+  }
+  *out = (camb_lensing_cross_t){sum[0], sum[1], sum[2], sum[3]};
+  return 0;
+}
+
 static int scalar_spectra_model(
     const cmb_cosmology_t *cosmology, const cmb_history_t *history,
     const int *ells, size_t ell_count, const double *k,
@@ -651,17 +919,13 @@ static int scalar_spectra_model(
     const size_t *epochs, size_t epoch_count, camb_halofit_version_t version,
     camb_hmcode_feedback_t feedback, const camb_external_nonlinear_t *external,
     const camb_scalar_initial_condition_t *condition, angular_result_t *out,
-    camb_lensing_power_t *lensing)
+    camb_lensing_power_t *lensing, unsigned workers)
 {
-  camb_scalar_sample_t *samples = NULL;
-  scalar_temperature_terms_t *temperature = NULL;
   transfer_node_t *nodes = NULL;
-  double *polter = NULL;
   double *weyl = NULL, last_scattering = 0.;
   double *q = NULL, *dq = NULL, curvature;
   camb_matter_power_t *linear = NULL;
-  camb_matter_amplitude_t *lens_transfers = NULL, *growth = NULL,
-			  *column = NULL;
+  camb_matter_amplitude_t *lens_transfers = NULL, *growth = NULL;
   cosmology_t angular;
   int rc = 1;
 
@@ -718,72 +982,47 @@ static int scalar_spectra_model(
     if (!q || !dq || curved_scalar_modes(curvature, k, k_count, q, dq))
       goto out_free;
   }
-  samples = calloc(history->count, sizeof *samples);
-  temperature = calloc(history->count, sizeof *temperature);
-  polter = calloc(history->count, sizeof *polter);
   nodes = calloc(ell_count * k_count, sizeof *nodes);
-  if (!samples || !temperature || !polter || !nodes)
+  if (!nodes)
     goto out_free;
   if (lensing) {
     last_scattering = recombination_peak(history);
-    weyl = malloc((epochs ? k_count : 1) * history->count * sizeof *weyl);
+    if (epochs)
+      weyl = malloc(k_count * history->count * sizeof *weyl);
     lens_transfers = calloc(ell_count * k_count, sizeof *lens_transfers);
-    if (last_scattering <= 0. || !weyl || !lens_transfers)
+    if (last_scattering <= 0. || (epochs && !weyl) || !lens_transfers)
       goto out_free;
   }
   if (epochs) {
     if (!external)
       linear = malloc(epoch_count * k_count * sizeof *linear);
     growth = malloc(epoch_count * k_count * sizeof *growth);
-    column = malloc(epoch_count * sizeof *column);
-    if ((!external && !linear) || !growth || !column)
+    if ((!external && !linear) || !growth)
       goto out_free;
   }
-  for (size_t i = 0; i < k_count; ++i) {
-    if (camb_scalar_evolve_initial(cosmology, history, k[i], condition,
-				   step_scale, samples) ||
-	camb_scalar_sources(history, k[i], samples, temperature, polter))
-      goto out_free;
-    if (lensing)
-      for (size_t j = 0; j < history->count; ++j)
-	weyl[(epochs ? i : 0) * history->count + j] = samples[j].weyl;
-    if (epochs && !external) {
-      double normalization = equation_dimensional_power_factor(k[i]);
-      for (size_t j = 0; j < epoch_count; ++j) {
-	camb_matter_transfer_t transfer;
-	if (camb_matter_transfer(history, epochs[j], k[i], samples + epochs[j],
-				 &transfer))
-	  goto out_free;
-	double total = normalization * transfer.total * transfer.total;
-	double cold =
-	    normalization * transfer.non_neutrino * transfer.non_neutrino;
-	linear[j * k_count + i] =
-	    (camb_matter_power_t){.total = total * power[i].scalar,
-				  .gr_total = total * power[i].gr_scalar,
-				  .non_neutrino = cold * power[i].scalar,
-				  .gr_non_neutrino = cold * power[i].gr_scalar};
-      }
-    }
-    for (size_t j = 0; j < ell_count; ++j) {
-      transfer_node_t *node = nodes + j * k_count + i;
-      double mode = q ? q[i] : k[i];
-
-      if (curvature > 0. && round(mode / dq[i]) <= ells[j])
-	continue;
-      if (cmb_temperature_transfer_curved((unsigned)ells[j], mode, curvature,
-					  history, temperature, history->count,
-					  &node->scalar_t) ||
-	  cmb_polarization_transfer_curved((unsigned)ells[j], mode, curvature,
-					   history, polter, history->count,
-					   &node->scalar_e))
-	goto out_free;
-      if (lensing && !epochs &&
-	  cmb_lensing_transfer_curved(
-	      (unsigned)ells[j], mode, curvature, history, last_scattering,
-	      weyl, history->count, &lens_transfers[j * k_count + i].lqc))
-	goto out_free;
-    }
-  }
+  struct mode_job job = {.cosmology = cosmology,
+			 .history = history,
+			 .condition = condition,
+			 .power = power,
+			 .k = k,
+			 .q = q,
+			 .dq = dq,
+			 .ells = ells,
+			 .epochs = epochs,
+			 .k_count = k_count,
+			 .ell_count = ell_count,
+			 .epoch_count = epoch_count,
+			 .step_scale = step_scale,
+			 .last_scattering = last_scattering,
+			 .nodes = nodes,
+			 .linear = linear,
+			 .growth = growth,
+			 .version = version,
+			 .feedback = feedback,
+			 .lens_transfers = lens_transfers,
+			 .weyl = weyl};
+  if (run_stage(&job, workers, k_count, project_modes))
+    goto out_free;
   if (epochs) {
     if (external) {
       double h =
@@ -798,21 +1037,13 @@ static int scalar_spectra_model(
 	  growth[j * k_count + i] = (camb_matter_amplitude_t){ratio, ratio};
 	}
       }
-    } else if (camb_matter_lensing_growth(
-		   cosmology, history, epochs, epoch_count, k, k_count, linear,
-		   version, camb_matter_primordial_index(k, power, k_count),
-		   feedback, growth)) {
-      goto out_free;
-    }
-    for (size_t i = 0; i < k_count; ++i) {
-      for (size_t j = 0; j < epoch_count; ++j)
-	column[j] = growth[j * k_count + i];
-      if (camb_project_nonlinear_weyl_grid(
-	      history, ells, ell_count, k[i], last_scattering,
-	      weyl + i * history->count, epochs, column, epoch_count,
-	      lens_transfers + i, k_count))
+    } else {
+      job.scalar_index = camb_matter_primordial_index(k, power, k_count);
+      if (run_stage(&job, workers, epoch_count, nonlinear_epochs))
 	goto out_free;
     }
+    if (run_stage(&job, workers, k_count, nonlinear_modes))
+      goto out_free;
   }
   for (size_t j = 0; j < ell_count; ++j)
     if (integrate_scalar_modes(&angular, ells[j], curvature, k, q, dq, power,
@@ -821,16 +1052,21 @@ static int scalar_spectra_model(
   if (lensing) {
     for (size_t j = 0; j < ell_count; ++j) {
       angular_result_t result;
-      /* Reuse the scalar auto-power quadrature with the * potential transfer. Take C_L, which has no * temperature conversion. */
+      camb_lensing_cross_t cross;
+      if (potential_cross(nodes + j * k_count, lens_transfers + j * k_count,
+			  power, k, q, dq, k_count, epochs != NULL, &cross))
+	goto out_free;
+      /* Reuse the first primary row for the dimensionless potential auto
+       * quadrature once its cross terms have been integrated. */
       for (size_t i = 0; i < k_count; ++i)
 	nodes[i] =
 	    (transfer_node_t){.scalar_t = lens_transfers[j * k_count + i].lqc};
       if (integrate_scalar_modes(&angular, ells[j], curvature, k, q, dq, power,
 				 nodes, k_count, &result))
 	goto out_free;
-      lensing[j] =
-	  (camb_lensing_power_t){result.lqc_cl.tt, result.gr_cl.tt,
-				 result.grid_change, result.gr_grid_change};
+      lensing[j] = (camb_lensing_power_t){result.lqc_cl.tt, result.gr_cl.tt,
+					  result.grid_change,
+					  result.gr_grid_change, cross};
       if (epochs) {
 	for (size_t i = 0; i < k_count; ++i)
 	  nodes[i].scalar_t = lens_transfers[j * k_count + i].gr;
@@ -846,15 +1082,11 @@ static int scalar_spectra_model(
 out_free:
   free(dq);
   free(q);
-  free(column);
   free(growth);
   free(linear);
   free(lens_transfers);
   free(weyl);
   free(nodes);
-  free(polter);
-  free(temperature);
-  free(samples);
   return rc;
 }
 
@@ -868,7 +1100,7 @@ int camb_scalar_spectra_halofit(
   return scalar_spectra_model(cosmology, history, ells, ell_count, k, power,
 			      k_count, step_scale, epochs, epoch_count, version,
 			      (camb_hmcode_feedback_t){0}, NULL, NULL, out,
-			      lensing);
+			      lensing, 1);
 }
 
 int camb_scalar_spectra_external(const cmb_cosmology_t *cosmology,
@@ -886,7 +1118,7 @@ int camb_scalar_spectra_external(const cmb_cosmology_t *cosmology,
   return scalar_spectra_model(cosmology, history, ells, ell_count, k, power,
 			      k_count, step_scale, epochs, epoch_count, 0,
 			      (camb_hmcode_feedback_t){0}, external, NULL, out,
-			      lensing);
+			      lensing, 1);
 }
 
 int camb_scalar_spectra_lensing(const cmb_cosmology_t *cosmology,
@@ -920,13 +1152,13 @@ int camb_scalar_spectra_initial(
 {
   return scalar_spectra_model(
       cosmology, history, ells, ell_count, k, power, k_count, step_scale, NULL,
-      0, 0, (camb_hmcode_feedback_t){0}, NULL, condition, out, lensing);
+      0, 0, (camb_hmcode_feedback_t){0}, NULL, condition, out, lensing, 1);
 }
 
 static int remap_model(const angular_result_t *spectra,
 		       const camb_lensing_power_t *lensing, int input_lmax,
 		       int output_lmax, size_t angular_steps, double scale,
-		       double lensing_amplitude, int gr,
+		       double lensing_amplitude, int gr, int lens_template,
 		       angular_power_t *unlensed, double *phi,
 		       angular_power_t *remapped, cmb_point_t *out)
 {
@@ -939,8 +1171,8 @@ static int remap_model(const angular_result_t *spectra,
       phi[ell] = lensing_amplitude *
 		 (gr ? potential->gr_phi_phi : potential->lqc_phi_phi);
     }
-    if (camb_lens_scalar(unlensed, phi, input_lmax, output_lmax, angular_steps,
-			 remapped))
+    if ((lens_template ? camb_lens_scalar_template : camb_lens_scalar)(
+	    unlensed, phi, input_lmax, output_lmax, angular_steps, remapped))
       return 1;
   }
   out[0] = out[1] = (cmb_point_t){0};
@@ -971,6 +1203,23 @@ int camb_scalar_lensed_initial(
     const camb_scalar_initial_condition_t *condition, cmb_point_t *lqc,
     cmb_point_t *gr)
 {
+  return camb_scalar_lensed_parallel(
+      cosmology, history, k, power, k_count, input_lmax, output_lmax,
+      step_scale, angular_steps, lensing_amplitude, epochs, epoch_count,
+      version, feedback, external, condition, lqc, gr, (camb_scalar_run_t){0});
+}
+
+int camb_scalar_lensed_parallel(
+    const cmb_cosmology_t *cosmology, const cmb_history_t *history,
+    const double *k, const transfer_power_t *power, size_t k_count,
+    int input_lmax, int output_lmax, double step_scale, size_t angular_steps,
+    double lensing_amplitude, const size_t *epochs, size_t epoch_count,
+    camb_halofit_version_t version, camb_hmcode_feedback_t feedback,
+    const camb_external_nonlinear_t *external,
+    const camb_scalar_initial_condition_t *condition, cmb_point_t *lqc,
+    cmb_point_t *gr, camb_scalar_run_t run)
+{
+  camb_lensing_cross_t *cross = run.cross;
   angular_result_t *spectra = NULL;
   camb_lensing_power_t *lensing = NULL;
   angular_power_t *unlensed = NULL, *remapped = NULL;
@@ -1013,12 +1262,42 @@ int camb_scalar_lensed_initial(
     ells[i] = (int)i + 2;
   if (scalar_spectra_model(cosmology, history, ells, count, k, power, k_count,
 			   step_scale, epochs, epoch_count, version, feedback,
-			   external, condition, spectra, lensing) ||
+			   external, condition, spectra, lensing,
+			   run.workers) ||
       remap_model(spectra, lensing, input_lmax, output_lmax, angular_steps,
-		  scale, lensing_amplitude, 0, unlensed, phi, remapped, lqc) ||
-      remap_model(spectra, lensing, input_lmax, output_lmax, angular_steps,
-		  scale, lensing_amplitude, 1, unlensed, phi, remapped, gr))
+		  scale, lensing_amplitude, 0, run.lens_template, unlensed, phi,
+		  remapped, lqc))
     goto out_free;
+  /* The power-law CLI feeds identical primary spectra to the pair. */
+  int identical = 1;
+  for (size_t j = 0; j < count; ++j) {
+    const angular_power_t a = spectra[j].lqc_cl, b = spectra[j].gr_cl;
+    if (a.tt != b.tt || a.ee != b.ee || a.te != b.te ||
+	(apply_lensing && lensing[j].lqc_phi_phi != lensing[j].gr_phi_phi)) {
+      identical = 0;
+      break;
+    }
+  }
+  if (identical)
+    memcpy(gr, lqc, ((size_t)output_lmax + 1) * sizeof *gr);
+  else if (remap_model(spectra, lensing, input_lmax, output_lmax, angular_steps,
+		       scale, lensing_amplitude, 1, run.lens_template, unlensed,
+		       phi, remapped, gr))
+    goto out_free;
+  if (cross) {
+    double unit = sqrt(scale) * sqrt(lensing_amplitude);
+    for (int l = 0; l <= output_lmax; ++l) {
+      camb_lensing_cross_t raw = apply_lensing && l >= 2
+				     ? lensing[l - 2].cross
+				     : (camb_lensing_cross_t){0};
+      cross[l] =
+	  (camb_lensing_cross_t){unit * raw.lqc_phi_t, unit * raw.lqc_phi_e,
+				 unit * raw.gr_phi_t, unit * raw.gr_phi_e};
+      if (!isfinite(cross[l].lqc_phi_t) || !isfinite(cross[l].lqc_phi_e) ||
+	  !isfinite(cross[l].gr_phi_t) || !isfinite(cross[l].gr_phi_e))
+	goto out_free;
+    }
+  }
   rc = 0;
 out_free:
   free(phi);

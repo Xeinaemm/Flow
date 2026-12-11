@@ -127,14 +127,16 @@ add_parallel_test(recombination visibility ion_species invalid_inputs)
 add_parallel_test(registry_init invalid_paths bootstrap)
 add_parallel_test(schema seed_parity integrity)
 add_parallel_test(cmb_projection bessel_projection curved_radial_functions curved_source_projection
-    temperature_sources lensing_source curved_polarization curved_temperature)
+    temperature_sources lensing_source curved_polarization curved_temperature limber_source)
 add_parallel_test(cmb_history reionization_history cpl_history exponential_history curved_history)
 add_parallel_test(camb_neutrino quadrature thermal_background perturbation_stress hierarchy_rhs
     fluid_approximation)
 add_parallel_test(camb_scalar hierarchy_rhs initial_conditions integrated_scalar dark_energy_fluid
     nonlinear_lensing acoustic_mode camb_reference camb_dark_energy_reference
-    camb_initial_angular_reference curved_scalar_evolution)
-add_parallel_test(camb_lensing zero_potential quadrature_reference)
+    camb_initial_angular_reference curved_scalar_evolution flat_band)
+add_parallel_test(camb_lensing zero_potential quadrature_reference template_reference)
+target_compile_definitions(test_camb_lensing PRIVATE
+    CAMB_REMAP_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/camb166_remap.dat")
 add_parallel_test(camb_initial_power power_law splined_power)
 add_parallel_test(camb_tensor hierarchy_and_projection integrated_tensor
     curved_tensor_evolution camb_transfer_reference curved_transfer_reference)
@@ -155,6 +157,10 @@ add_parallel_test(planck_low commander simall simall_bb simall_eebb out_of_bound
     plik plik_tt plik_lite_tt plik_lite_ttteee)
 add_parallel_test(cmb windows preview_scalar preview_tensors preview_halofit
     cache external_identity initial_identity halofit_identity planck_low)
+add_executable(test_camb_pr3 tests/test_camb_pr3.c)
+target_link_libraries(test_camb_pr3 PRIVATE core)
+add_test(NAME camb_pr3_reference COMMAND test_camb_pr3
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/camb166.dat" "${PLANCK_ROOT}")
 
 set_tests_properties(cmb_planck_low PROPERTIES
     SKIP_REGULAR_EXPRESSION "Planck low-l data unavailable")

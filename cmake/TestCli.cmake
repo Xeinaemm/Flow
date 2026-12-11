@@ -39,6 +39,10 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
         matter_initial_vector
         cmb_initial_cdm
         cmb_scalar_curvature
+        cmb_vectors
+        cmb_recombination_ee
+        cmb_lens_cross
+        cmb_acoustic_grid
         cmb_tensor_curvature
         cmb_scalar_curved_halofit
         cmb_source_windows
@@ -65,6 +69,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
         add_test(NAME "cli_${case}" COMMAND "${CMAKE_COMMAND}"
             "-DCASE=${case}" "-DPARENT=$<TARGET_FILE:parent>" "-DWORKER=$<TARGET_FILE:worker>"
             "-DPLANCK_DATA=${PLANCK_DATA}" "-DROOT=${CMAKE_CURRENT_BINARY_DIR}/cli-fixture"
+            "-DWORKERS=${TASK_WORKERS}"
             -P "${CMAKE_CURRENT_LIST_FILE}")
         set_tests_properties("cli_${case}" PROPERTIES TIMEOUT 180 LABELS cli)
     endforeach()
@@ -646,6 +651,95 @@ macro(cli_ratio_grid_lensing)
     if(NOT external_phi GREATER linear_phi OR EXISTS "${ROOT}/database/unused.sqlite3")
         message(FATAL_ERROR "Standalone power-law projection did not apply the grid or created a database")
     endif()
+endmacro()
+
+macro(cli_cmb_acoustic_grid)
+    set(args cmb --c-scalar --power-law --k-min 0.00001 --k-max 0.015
+        --k-nodes 17 --acoustic-grid --limber-phi-lmin 12 --lmax 20 --lens-lmax 32 --points)
+    foreach(model IN ITEMS linear nonlinear)
+        if(model STREQUAL nonlinear)
+            list(APPEND args --halofit)
+        endif()
+        run("\"acoustic_grid\":1,\"limber_phi_lmin\":12" ${args} --workers 1)
+        set(serial "${last_output}")
+        if(WORKERS GREATER 1)
+            run("\"event\":\"cmb_point\"" ${args} --workers 2)
+            if(NOT serial STREQUAL last_output)
+                message(FATAL_ERROR "Thread count changed ${model} spectra")
+            endif()
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_cmb_lens_cross)
+    set(args cmb --c-scalar --power-law --k-min 0.000007 --k-max 0.05
+        --k-nodes 129 --lmax 4 --lens-lmax 10 --lens-cross)
+    # CAMB 1.6.6 linear reference at ell=2 after removing
+    # [ell*(ell+1)]^(3/2)/(2*pi). Check the sqrt(A_L) scaling too.
+    foreach(amplitude IN ITEMS 1 4)
+        run("\"event\":\"cmb_lens_cross\"" ${args} --alens ${amplitude})
+        string(REGEX MATCH "\\{\"event\":\"cmb_lens_cross\",\"ell\":2,[^}]+}" row "${last_output}")
+        string(JSON t GET "${row}" gr_phi_t)
+        string(JSON e GET "${row}" gr_phi_e)
+        if(amplitude EQUAL 1)
+            if(NOT t GREATER 0.00124 OR NOT t LESS 0.00133 OR
+               NOT e GREATER -0.00000530 OR NOT e LESS -0.00000518)
+                message(FATAL_ERROR "CAMB phi cross mismatch: ${row}")
+            endif()
+        elseif(NOT t GREATER 0.00248 OR NOT t LESS 0.00266 OR
+               NOT e GREATER -0.00001060 OR NOT e LESS -0.00001036)
+            message(FATAL_ERROR "A_L scaling mismatch: ${row}")
+        endif()
+    endforeach()
+endmacro()
+
+macro(cli_cmb_recombination_ee)
+    # Turn off reionization and lensing to isolate the long-wave
+    # photon tight-coupling transition. CAMB 1.6.6 D_40^EE = 0.0635307.
+    run("\"event\":\"cmb_point\"" cmb --c-scalar --power-law --tau 0 --alens 0
+        --k-min 0.000007 --k-max 0.05 --k-nodes 257 --acoustic-grid
+        --lmax 41 --lens-lmax 80 --points)
+    string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"gr\",\"ell\":40,[^}]+}" row "${last_output}")
+    string(JSON ee GET "${row}" ee)
+    if(NOT ee GREATER 0.00024218 OR NOT ee LESS 0.00024462)
+        message(FATAL_ERROR "Unlensed EE at ell=40 failed: ${row}")
+    endif()
+endmacro()
+
+macro(cli_cmb_vectors)
+    set(args cmb --vectors --power-law --sum-mnu 0 --tau 0 --k-min 1e-7
+        --k-max 0.09 --k-nodes 513 --lmax 4 --points)
+    run("\"event\":\"cmb_vectors\"" ${args})
+    # CAMB 1.6.6 vector D_4, accuracy and hierarchy boosts 2.
+    foreach(solution IN ITEMS gr lqc)
+        string(REGEX MATCH "\\{\"event\":\"cmb_point\",\"solution\":\"${solution}\",\"ell\":4,[^}]+}" row "${last_output}")
+        set(reference 18740 0.0238586 0.0499775 12.7111)
+        foreach(channel IN ITEMS tt ee bb te)
+            list(POP_FRONT reference expected)
+            string(JSON value GET "${row}" "${channel}")
+            # Convert raw C_4 to D_4 with 4*5/(2*pi). CMake math is integer-only.
+            if(channel STREQUAL tt)
+                set(bounds 5800 5970)
+            elseif(channel STREQUAL ee)
+                set(bounds 0.00735 0.00765)
+            elseif(channel STREQUAL bb)
+                set(bounds 0.0154 0.0160)
+            else()
+                set(bounds 3.91 4.08)
+            endif()
+            list(GET bounds 0 lower)
+            list(GET bounds 1 upper)
+            if(NOT value GREATER lower OR NOT value LESS upper)
+                message(FATAL_ERROR "Vector ${channel} C4=${value}, CAMB D4=${expected}")
+            endif()
+        endforeach()
+    endforeach()
+    foreach(option IN ITEMS --tensors --planck-low --c-scalar)
+        execute_process(COMMAND "${PARENT}" ${args} ${option} RESULT_VARIABLE rc)
+        if(NOT rc EQUAL 2)
+            message(FATAL_ERROR "Vector-only run accepted ${option}")
+        endif()
+    endforeach()
 endmacro()
 
 macro(cli_cmb_scalar_curvature)

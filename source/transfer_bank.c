@@ -215,7 +215,7 @@ int transfer_bank_integrate_cancelable(const char *path, int64_t id,
   if (cosmology_validate(&r.cosmology, sizeof r.cosmology) ||
       c[7] != policy_constants.spectrum.scalar_amplitude ||
       sql_int(s, 14, &ell) || sql_int(s, 15, &n) || ell < 2 ||
-      ell > ANGULAR_GRID_MAX_ELL || n < 3 || n > ANGULAR_GRID_MAX_NODES ||
+      ell > TRANSFER_BANK_MAX_ELL || n < 3 || n > ANGULAR_GRID_MAX_NODES ||
       !(n % 2) || (uint64_t)(ell - 1) * (uint64_t)n > TRANSFER_MAX_SAMPLES ||
       sqlite3_step(s) != SQLITE_DONE)
     goto end;

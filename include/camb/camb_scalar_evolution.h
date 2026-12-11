@@ -74,8 +74,13 @@ int camb_scalar_spectra(const cmb_cosmology_t *cosmology,
 			double step_scale, angular_result_t *out);
 
 typedef struct {
+  double lqc_phi_t, lqc_phi_e, gr_phi_t, gr_phi_e;
+} camb_lensing_cross_t;
+
+typedef struct {
   double lqc_phi_phi, gr_phi_phi; /* Dimensionless C_L of the potential. */
   double grid_change, gr_grid_change;
+  camb_lensing_cross_t cross; /* Dimensionless, before applying A_L. */
 } camb_lensing_power_t;
 
 /** Project the primary spectra and optionally the linear lensing potential.
@@ -182,5 +187,25 @@ int camb_scalar_lensed_initial(
     const camb_external_nonlinear_t *external,
     const camb_scalar_initial_condition_t *condition, cmb_point_t *lqc,
     cmb_point_t *gr);
+
+typedef struct {
+  unsigned workers;
+  int lens_template;
+  camb_lensing_cross_t *cross;
+} camb_scalar_run_t;
+
+/** Parallel version, with the same deterministic k quadrature. Zero or one
+ * selects serial execution. Workers own independent perturbation histories.
+ * Optional cross[0..output_lmax] receives raw phi-T and phi-E C_l in
+ * microkelvin, including sqrt(A_L), before remapping the primary fields. */
+int camb_scalar_lensed_parallel(
+    const cmb_cosmology_t *cosmology, const cmb_history_t *history,
+    const double *k, const transfer_power_t *power, size_t k_count,
+    int input_lmax, int output_lmax, double step_scale, size_t angular_steps,
+    double lensing_amplitude, const size_t *epochs, size_t epoch_count,
+    camb_halofit_version_t version, camb_hmcode_feedback_t feedback,
+    const camb_external_nonlinear_t *external,
+    const camb_scalar_initial_condition_t *condition, cmb_point_t *lqc,
+    cmb_point_t *gr, camb_scalar_run_t run);
 
 #endif

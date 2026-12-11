@@ -3,6 +3,43 @@
 #include <math.h>
 #include <stdio.h>
 
+static int limber_source(void)
+{
+  late_point_t axis[] = {{.eta = 1.}, {.eta = 4.}, {.eta = 6.}, {.eta = 10.}};
+  cmb_history_t history = {.count = 4, .background = axis};
+  double weyl[] = {0., -2., -1., 0.};
+  double exact, below, result;
+  if (cmb_lensing_transfer(9, 2.1, &history, 2., weyl, 4, &exact))
+    return 1;
+  history.limber_phi_lmin = 10;
+  /* At ell=10 the Limber distance is 5 Mpc. The source at eta=5
+   * interpolates between 4*2/(8*6) and 2*4/(8*4). */
+  double expected = .5 * (1. / 6. + .25) * sqrt(acos(-1.) / 21.) / 2.1;
+  if (cmb_lensing_transfer(9, 2.1, &history, 2., weyl, 4, &below) ||
+      below != exact ||
+      cmb_lensing_transfer(10, 2.1, &history, 2., weyl, 4, &result) ||
+      fabs(result / expected - 1.) > 1e-14 ||
+      cmb_lensing_transfer(20, 2.1, &history, 2., weyl, 4, &result) ||
+      result != 0.)
+    return 1;
+  /* Choose a radial mode for which chi=5 in both curvature signs. */
+  for (int sign = -1; sign <= 1; sign += 2) {
+    double angle = sign > 0 ? asin(10.5 / 21.) : asinh(10.5 / 21.);
+    double inverse = angle / 5., q = 21. * inverse;
+    double source = sign > 0 ? sin(8. * inverse) : sinh(8. * inverse);
+    double a = sign > 0 ? sin(2. * inverse) / sin(6. * inverse)
+			: sinh(2. * inverse) / sinh(6. * inverse);
+    double jacobian = sqrt(1. - sign * 100. / 441.);
+    double curved = .5 * (4. * a + 2.) * inverse / source *
+		    sqrt(acos(-1.) / (21. * jacobian)) / q;
+    if (cmb_lensing_transfer_curved(10, q, sign * inverse * inverse, &history,
+				    2., weyl, 4, &result) ||
+	fabs(result / curved - 1.) > 1e-13)
+      return 1;
+  }
+  return 0;
+}
+
 static int temperature_sources(void)
 {
   const cosmology_t cosmology = {67.4,	.0224, .120,   .054,  .06,
@@ -263,7 +300,7 @@ int main(int argc, char **argv)
       TEST_CASE(bessel_projection),	   TEST_CASE(curved_radial_functions),
       TEST_CASE(curved_source_projection), TEST_CASE(temperature_sources),
       TEST_CASE(lensing_source),	   TEST_CASE(curved_polarization),
-      TEST_CASE(curved_temperature),
+      TEST_CASE(curved_temperature),	   TEST_CASE(limber_source),
   };
   return run_test_cases(argc, argv, cases, sizeof cases / sizeof cases[0]);
 }

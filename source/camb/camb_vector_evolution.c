@@ -95,9 +95,10 @@ int camb_vector_evolve(const cmb_cosmology_t *cosmology,
   camb_vector_initial_t initial;
 
   if (!cosmology || cosmology->sum_mnu != 0. || !history ||
-      history->dynamical_dark_energy || !history->background ||
-      !history->thermo || history->count < 2 || !source || !isfinite(k) ||
-      k <= 0. || !(step_scale > 0. && step_scale <= 1.) ||
+      history->spatial_curvature != 0. || history->dynamical_dark_energy ||
+      !history->background || !history->thermo || history->count < 2 ||
+      !source || !isfinite(k) || k <= 0. ||
+      !(step_scale > 0. && step_scale <= 1.) ||
       !(history->summary.omega_gamma > 0.))
     return 1;
   eta0 = history->background[0].eta;

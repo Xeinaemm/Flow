@@ -369,6 +369,11 @@ static int build_history(const cmb_cosmology_t *cosmology, double omk,
   };
   if (late_model_init_curved(&late, sizeof late, omk, w0, wa, &model))
     return 1;
+  history.neutrino_mass_ratio = model.mass_ratio;
+  history.massive_per_photon =
+      model.nu_scale *
+      accepted_constants.cosmology.neutrino_entropy_integral_i3 /
+      model.s.omega_gamma;
   double inverse_hubble_distance =
       cosmology->hubble / accepted_constants.late.light_km_s;
   history.spatial_curvature =

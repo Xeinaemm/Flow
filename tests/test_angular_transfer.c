@@ -72,7 +72,10 @@ static int integration(void)
   CHECK(out.lqc_cl.ee > 0.);
   CHECK(out.grid_change > 0.);
   CHECK(angular_integrate(&c, sizeof c, 1, k, p, v, n, &out, sizeof out));
-  CHECK(angular_integrate(&c, sizeof c, 2601, k, p, v, n, &out, sizeof out));
+  CHECK(!angular_integrate(&c, sizeof c, ANGULAR_GRID_MAX_ELL, k, p, v, n, &out,
+			   sizeof out));
+  CHECK(angular_integrate(&c, sizeof c, ANGULAR_GRID_MAX_ELL + 1, k, p, v, n,
+			  &out, sizeof out));
   CHECK(angular_integrate(&c, sizeof c, 2, k, p, v, n - 1, &out, sizeof out));
   CHECK(angular_integrate(&c, sizeof c, 2, k, p, v, n, &out, sizeof out - 1));
   CHECK(angular_integrate(&c, sizeof c - 1, 2, k, p, v, n, &out, sizeof out));

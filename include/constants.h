@@ -68,7 +68,8 @@
 #define DOP853_DENSE_STAGES 4 /* Dense interpolation polynomial degree terms. */
 
 /* Transfer, CMB, Planck, and spectrum limits. */
-#define ANGULAR_GRID_MAX_ELL 2600 /* Maximum multipole in angular transfer. */
+#define ANGULAR_GRID_MAX_ELL 4000 /* Maximum multipole in angular transfer. */
+#define TRANSFER_BANK_MAX_ELL 2600 /* Existing SQLite transfer and derived tables. */
 #define ANGULAR_GRID_MAX_NODES 20000 /* Maximum k-nodes per angular call. */
 #define ANGULAR_CALIBRATION_NODES 201 /* Calibration normal-CDF samples. */
 #define ANGULAR_CALIBRATION_COMPONENTS 4 /* Observed/predicted/stddev/unused. */
@@ -300,6 +301,8 @@ typedef struct {
   /* Exact cosmological radiative and Boltzmann perturbative constants. */
   struct {
     double neutrino_temp_ratio_4_11; /* (T_nu/T_gamma)^3 = 4/11 factor. */
+    double standard_neutrino_neff; /* CAMB heating of three active species. */
+    double neutrino_number_integral_i2; /* 3 zeta(3) / 2. */
     double fermion_boson_stat_factor; /* Fermion vs boson factor 7/8. */
     double baryon_photon_sound_factor; /* 3/4 factor in baryon-photon R. */
     double helium_electron_nucleon_factor; /* 3/4 factor in (1 - 3/4 Y_He) n_e. */
