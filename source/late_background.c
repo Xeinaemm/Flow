@@ -56,7 +56,8 @@ static double thermal_mass_ratio(late_model_t *m, double cold_ratio,
 				 double target)
 {
   double lo = 0., hi = cold_ratio;
-  for (int i = 0; i < 50; ++i) {
+  for (int i = 0; i < policy_constants.camb_neutrino.mass_bisection_iterations;
+       ++i) {
     double rho, pressure;
     m->mass_ratio = .5 * (lo + hi);
     massive(m, 1., &rho, &pressure);
@@ -99,8 +100,11 @@ int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
 	 * here). */
     size_t k = 0;
     double standard = accepted_constants.cosmology.standard_neutrino_neff;
-    double degeneracy = fmin(c->neff, standard / 3.);
-    double number = pow(fmin(c->neff, standard) / 3., .75);
+    double degeneracy = fmin(c->neff, standard / CAMB_ACTIVE_NEUTRINOS);
+    double temperature_ratio = pow(
+	fmin(c->neff, standard) / CAMB_ACTIVE_NEUTRINOS,
+	1. / accepted_constants.cosmology.blackbody_energy_temperature_power);
+    double number = temperature_ratio * temperature_ratio * temperature_ratio;
     double cold_ratio =
 	c->sum_mnu / m->s.neutrino_temperature_ev * number / degeneracy;
     double target = cold_ratio *
@@ -122,10 +126,12 @@ int late_model_init_curved(const late_cosmology_t *c, size_t size, double omk,
 	}
     }
     /* ThermalNuBackground_find_nu_mass_for_rho uses this radiation floor. */
-    if (target > 1.001) {
+    if (target > policy_constants.camb_neutrino.minimum_massive_density_ratio) {
       double relativistic = m->s.omega_gamma * fnu * degeneracy;
       m->s.omega_nu_massless = m->s.omega_gamma * fnu * (c->neff - degeneracy);
-      m->s.neutrino_temperature_ev *= pow(degeneracy, .25);
+      m->s.neutrino_temperature_ev *= pow(
+	  degeneracy,
+	  1. / accepted_constants.cosmology.blackbody_energy_temperature_power);
       m->nu_scale = relativistic / i3;
       m->s.omega_nu_massive_today = relativistic * target;
       m->mass_ratio =

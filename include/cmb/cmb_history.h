@@ -4,6 +4,12 @@
 #include <cmb/cmb.h>
 #include <late_background.h>
 
+typedef enum {
+  CAMB_RADIATION_FULL,
+  CAMB_RADIATION_CMB,
+  CAMB_RADIATION_TRANSFER
+} camb_radiation_t;
+
 typedef struct {
   size_t count;
   late_summary_t summary;
@@ -19,6 +25,9 @@ typedef struct {
   double dark_energy_w0, dark_energy_wa;
   double spatial_curvature; /* Spatial K in Mpc^-2. */
   unsigned limber_phi_lmin; /* Zero keeps exact radial lensing projection. */
+  camb_radiation_t radiation; /* Late-time radiation streaming approximation. */
+  int high_precision_transfer;
+  int integrate_massive; /* Continue exact momentum integration into the cold regime. */
   double neutrino_mass_ratio; /* Mass in units of today's thermal energy. */
   double
       massive_per_photon; /* Relativistic energy density relative to photons. */

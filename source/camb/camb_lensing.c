@@ -115,14 +115,13 @@ static void correlation_add(const struct lens_kernel *r, int ell, double x,
 }
 
 /* CorrFuncFullSky uses Max_l - lensed_convolution_margin + 750. */
-enum { template_extension = 650 };
 static const struct {
   double tt, ee, te, pp;
 } high_l[] = {
 #include "high_l_template.inc"
 };
 _Static_assert(sizeof high_l / sizeof high_l[0] >=
-		   CMB_HIGH_MAX_ELL + template_extension - 1,
+		   CMB_HIGH_MAX_ELL + CAMB_LENS_TEMPLATE_EXTENSION - 1,
 	       "Insufficient lensing template support");
 
 static int lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
@@ -137,7 +136,7 @@ static int lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
       output_lmax < 2 || output_lmax > input_lmax ||
       input_lmax > CMB_HIGH_MAX_ELL)
     return 1;
-  int last = input_lmax + (extrapolate ? template_extension : 0);
+  int last = input_lmax + (extrapolate ? CAMB_LENS_TEMPLATE_EXTENSION : 0);
   if (!angular_steps)
     angular_steps =
 	(size_t)last *
@@ -188,7 +187,8 @@ static int lens_scalar(const angular_power_t *unlensed, const double *phi_phi,
       r->te = weight * primary * high_l[ell - 2].te;
       r->deflection = weight * potential * high_l[ell - 2].pp;
     }
-    if (kernel[input_lmax + 1].deflection > 1e-7)
+    if (kernel[input_lmax + 1].deflection >
+	policy_constants.cmb_projection.max_template_deflection)
       goto out_free;
   }
   for (int ell = 0; ell <= output_lmax; ++ell)

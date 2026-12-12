@@ -31,8 +31,9 @@ typedef struct {
   FILE *dust_tt, *leakage, *noise_ee, *subpixel;
 } planck_plik_foregrounds_t;
 
-/** Nuisance parameter names in the released check-vector order. */
+/** nuisance_t parameter names in the released check-vector order. */
 extern const char *const planck_plik_nuisance_names[PLANCK_PLIK_NUISANCE_COUNT];
+const char *planck_plik_tt_nuisance_name(size_t index);
 
 /** Score the baseline PR3 TTTEEE likelihood with all released components.
  * Input spectra are raw C_l through multipole 2508. The caller owns the

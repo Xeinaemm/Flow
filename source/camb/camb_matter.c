@@ -7,6 +7,7 @@
 #include <camb/camb_hmcode.h>
 #include <camb/camb_matter.h>
 #include <camb/camb_flat_projection.h>
+#include <camb/camb_parallel.h>
 #include <constants.h>
 #include <limits.h>
 #include <float.h>
@@ -54,6 +55,8 @@ int camb_matter_transfer(const cmb_history_t *history, size_t index, double k,
 	  massive_density > 0. ? massive_perturbation / massive_density : 0.,
       .total = (contrast + massive_perturbation) / (ordinary + massive_density),
       .non_neutrino = contrast / ordinary,
+      .total_de =
+	  sample->total_density_perturbation / (ordinary + massive_density),
       .k2_weyl = k * k * sample->weyl,
       .newtonian_cdm_velocity = velocity_scale * sample->metric.shear,
       .newtonian_baryon_velocity =
@@ -64,8 +67,8 @@ int camb_matter_transfer(const cmb_history_t *history, size_t index, double k,
   if (!isfinite(result.cdm) || !isfinite(result.baryon) ||
       !isfinite(result.photon) || !isfinite(result.massless) ||
       !isfinite(result.massive) || !isfinite(result.total) ||
-      !isfinite(result.non_neutrino) || !isfinite(result.k2_weyl) ||
-      !isfinite(result.newtonian_cdm_velocity) ||
+      !isfinite(result.non_neutrino) || !isfinite(result.total_de) ||
+      !isfinite(result.k2_weyl) || !isfinite(result.newtonian_cdm_velocity) ||
       !isfinite(result.newtonian_baryon_velocity) ||
       !isfinite(result.baryon_cdm_velocity))
     return 1;
@@ -84,64 +87,105 @@ int camb_matter_power(const cmb_cosmology_t *cosmology,
 				   step_scale, out);
 }
 
-int camb_matter_power_initial(
-    const cmb_cosmology_t *cosmology, const cmb_history_t *history,
-    const camb_scalar_initial_condition_t *condition, const size_t *epochs,
-    size_t epoch_count, const double *k, const transfer_power_t *primordial,
-    size_t k_count, double step_scale, camb_matter_power_t *out)
-{
-  camb_scalar_sample_t *samples;
-  int rc = 1;
+struct matter_job {
+  const cmb_cosmology_t *cosmology;
+  const cmb_history_t *history;
+  const camb_scalar_initial_condition_t *condition;
+  const size_t *epochs;
+  const double *k;
+  const transfer_power_t *primordial;
+  size_t epoch_count, k_count;
+  double step_scale;
+  camb_matter_power_t *power;
+  camb_matter_transfer_t *transfers;
+};
 
-  if (!cosmology || !history || !history->background || !history->thermo ||
-      history->count < 2 || history->count > LATE_BG_MAX_NODES || !epochs ||
-      !epoch_count || epoch_count > history->count || !k || !k_count ||
-      !primordial || !out || epoch_count > SIZE_MAX / k_count / sizeof *out ||
-      !(step_scale > 0. && step_scale <= 1.))
-    return 1;
-  for (size_t j = 0; j < epoch_count; ++j)
-    if (epochs[j] >= history->count || (j && epochs[j] <= epochs[j - 1]))
-      return 1;
-  for (size_t i = 0; i < k_count; ++i)
-    if (!isfinite(k[i]) || k[i] <= 0. || (i && k[i] <= k[i - 1]) ||
-	!isfinite(primordial[i].scalar) || primordial[i].scalar < 0. ||
-	!isfinite(primordial[i].gr_scalar) || primordial[i].gr_scalar < 0.)
-      return 1;
-  samples = calloc(history->count, sizeof *samples);
+static int matter_modes(const void *context, size_t first, size_t stride)
+{
+  const struct matter_job *job = context;
+  camb_scalar_sample_t *samples = calloc(job->history->count, sizeof *samples);
   if (!samples)
     return 1;
-  for (size_t i = 0; i < k_count; ++i) {
-    double scale = equation_dimensional_power_factor(k[i]);
-
-    if (camb_scalar_evolve_initial(cosmology, history, k[i], condition,
-				   step_scale, samples))
+  int rc = 1;
+  for (size_t i = first; i < job->k_count; i += stride) {
+    double k = job->k[i];
+    if (camb_scalar_evolve_initial(job->cosmology, job->history, k,
+				   job->condition, job->step_scale, samples))
       goto out_free;
-    for (size_t j = 0; j < epoch_count; ++j) {
-      camb_matter_transfer_t transfer;
-      camb_matter_power_t power;
-      double total, ordinary;
-      if (camb_matter_transfer(history, epochs[j], k[i], samples + epochs[j],
-			       &transfer))
+    for (size_t j = 0; j < job->epoch_count; ++j) {
+      size_t epoch = job->epochs[j], index = j * job->k_count + i;
+      camb_matter_transfer_t t;
+      if (camb_matter_transfer(job->history, epoch, k, samples + epoch, &t))
 	goto out_free;
-      total = scale * transfer.total * transfer.total;
-      ordinary = scale * transfer.non_neutrino * transfer.non_neutrino;
-      double cross = scale * transfer.total * transfer.newtonian_cdm_velocity;
-      power = (camb_matter_power_t){
-	  total * primordial[i].scalar,	   total * primordial[i].gr_scalar,
-	  ordinary * primordial[i].scalar, ordinary * primordial[i].gr_scalar,
-	  cross * primordial[i].scalar,	   cross * primordial[i].gr_scalar};
+      if (job->transfers)
+	job->transfers[index] = t;
+      if (!job->power)
+	continue;
+      const transfer_power_t *p = job->primordial + i;
+      double scale = equation_dimensional_power_factor(k);
+      double total = scale * t.total * t.total;
+      double ordinary = scale * t.non_neutrino * t.non_neutrino;
+      double cross = scale * t.total * t.newtonian_cdm_velocity;
+      camb_matter_power_t power = {
+	  total * p->scalar,	   total * p->gr_scalar, ordinary * p->scalar,
+	  ordinary * p->gr_scalar, cross * p->scalar,	 cross * p->gr_scalar};
       if (!isfinite(power.total) || !isfinite(power.gr_total) ||
 	  !isfinite(power.non_neutrino) || !isfinite(power.gr_non_neutrino) ||
 	  !isfinite(power.density_velocity) ||
 	  !isfinite(power.gr_density_velocity))
 	goto out_free;
-      out[j * k_count + i] = power;
+      job->power[index] = power;
     }
   }
   rc = 0;
 out_free:
   free(samples);
   return rc;
+}
+
+int camb_matter_grid(const cmb_cosmology_t *cosmology,
+		     const cmb_history_t *history,
+		     const camb_scalar_initial_condition_t *condition,
+		     const size_t *epochs, size_t epoch_count, const double *k,
+		     const transfer_power_t *primordial, size_t k_count,
+		     double step_scale, unsigned workers,
+		     camb_matter_power_t *out,
+		     camb_matter_transfer_t *transfers)
+{
+  if (!cosmology || !history || !history->background || !history->thermo ||
+      history->count < 2 || history->count > LATE_BG_MAX_NODES || !epochs ||
+      !epoch_count || epoch_count > history->count || !k || !k_count ||
+      (!out && !transfers) ||
+      (out &&
+       (!primordial || epoch_count > SIZE_MAX / k_count / sizeof *out)) ||
+      (transfers && epoch_count > SIZE_MAX / k_count / sizeof *transfers) ||
+      !(step_scale > 0. && step_scale <= 1.))
+    return 1;
+  for (size_t j = 0; j < epoch_count; ++j)
+    if (epochs[j] >= history->count || (j && epochs[j] <= epochs[j - 1]))
+      return 1;
+  for (size_t i = 0; i < k_count; ++i) {
+    if (!isfinite(k[i]) || k[i] <= 0. || (i && k[i] <= k[i - 1]))
+      return 1;
+    if (out &&
+	(!isfinite(primordial[i].scalar) || primordial[i].scalar < 0. ||
+	 !isfinite(primordial[i].gr_scalar) || primordial[i].gr_scalar < 0.))
+      return 1;
+  }
+  const struct matter_job job = {cosmology,  history,	 condition,   epochs,
+				 k,	     primordial, epoch_count, k_count,
+				 step_scale, out,	 transfers};
+  return camb_parallel_stage(&job, workers, k_count, matter_modes);
+}
+
+int camb_matter_power_initial(
+    const cmb_cosmology_t *cosmology, const cmb_history_t *history,
+    const camb_scalar_initial_condition_t *condition, const size_t *epochs,
+    size_t epoch_count, const double *k, const transfer_power_t *primordial,
+    size_t k_count, double step_scale, camb_matter_power_t *out)
+{
+  return camb_matter_grid(cosmology, history, condition, epochs, epoch_count, k,
+			  primordial, k_count, step_scale, 1, out, NULL);
 }
 
 /** Locate CAMB's last-scattering epoch at recombination optical depth one. */

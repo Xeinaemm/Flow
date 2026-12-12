@@ -88,7 +88,8 @@
 #define PLANCK_LOW_MULTIPOLE_COUNT 28 /* Number of multipoles 2..29. */
 #define PLANCK_COMMANDER_BINS 1000 /* Commander spline bin count per row. */
 #define PLANCK_COMMANDER_ROWS 249 /* Total rows in Commander FITS table. */
-#define PLANCK_SIMALL_BINS 3000 /* SimAll histogram bin count per ell. */
+#define PLANCK_SIMALL_BINS 3000 /* SimAll EE histogram bin count per ell. */
+#define PLANCK_SIMALL_BB_BINS 2000 /* SimAll BB histogram bin count per ell. */
 #define PLANCK_BINARY64_BYTES 8u /* IEEE binary64 storage width, bytes. */
 #define SPECTRUM_GRID_NODES 20000u /* Maximum output nodes in primordial run. */
 #define LQCFLOW_SPECTRUM_MAX_MODES 10000 /* Internal spectrum grid buffer. */
@@ -117,7 +118,17 @@
 #define CAMB_SECOND_ORDER_ROMBERG_ORDER 5 /* Maximum Neville extrapolation order. */
 #define CAMB_SECOND_ORDER_ROMBERG_COLS 6 /* Neville extrapolation scratch len. */
 #define CAMB_TENSOR_DEFAULT_MOMENTS 15 /* Default tensor neutrino moments. */
-#define CAMB_TENSOR_DEFAULT_BINS 3 /* Default tensor massive neutrino bins. */
+#define CAMB_NEUTRINO_MAX_BINS CAMB_NEUTRINO_OPT_MAX_POINTS
+#define CAMB_RADIATION_LOW_MOMENTS 3 /* Monopole through quadrupole. */
+#define CAMB_ACTIVE_NEUTRINOS 3 /* Thermally populated standard species. */
+#define CAMB_MIN_BOOST 1
+#define CAMB_MAX_BOOST CAMB_NEUTRINO_OPT_TIERS
+#define CAMB_LARGE_SCALE_PHOTON_LMAX 8 /* Before reionization enhancement. */
+#define CAMB_T_REION_FACTOR 4 /* Extra temperature moments for reionization. */
+#define CAMB_E_REION_FACTOR 2 /* Extra polarization moments for reionization. */
+#define CAMB_TRANSFER_MASSLESS_LMAX 45 /* High-precision transfer depth per boost. */
+#define CAMB_TRANSFER_MASSIVE_LMAX 25 /* Depth per momentum bin and boost. */
+#define CAMB_LENS_TEMPLATE_EXTENSION 650 /* CAMB high-L tail beyond the input. */
 #define CAMB_VECTOR_DEFAULT_MOMENTS 15 /* Default vector neutrino moments. */
 
 /* Workflow, IPC, storage, and database validation constants. */
@@ -301,6 +312,11 @@ typedef struct {
   /* Exact cosmological radiative and Boltzmann perturbative constants. */
   struct {
     double neutrino_temp_ratio_4_11; /* (T_nu/T_gamma)^3 = 4/11 factor. */
+    double photon_polarization_normalization; /* E-mode source factor 15/8. */
+    double radial_quadrupole_limit; /* j_2(x)/x^2 as x approaches zero. */
+    double photon_octupole_factor; /* Hierarchy coupling from ell=2 to ell=3. */
+    double tight_e2_leading, tight_e2_mean_free_path2; /* Tight-coupling E2 coefficients. */
+    double tight_e2_derivative, tight_e2_opacity, tight_e3_opacity; /* Derivative terms. */
     double standard_neutrino_neff; /* CAMB heating of three active species. */
     double neutrino_number_integral_i2; /* 3 zeta(3) / 2. */
     double fermion_boson_stat_factor; /* Fermion vs boson factor 7/8. */
@@ -461,6 +477,54 @@ typedef struct {
 } accepted_constants_t;
 extern accepted_constants_t accepted_constants;
 
+/* Scalar hierarchy and transition criteria in CAMB equations.f90. */
+typedef struct {
+  double photon_lmax; /* Temperature and E hierarchy at high q. */
+  double neutrino_lmax; /* Massless hierarchy at high q. */
+  double massive_lmax; /* Massive hierarchy per momentum bin. */
+  double heavy_mass_ratio; /* Mass/temperature threshold for deeper hierarchies. */
+  double heavy_massless_lmax; /* Massless moments when a heavy species is present. */
+  double heavy_massive_lmax; /* Massive moments when a heavy species is present. */
+  double large_scale_q; /* Large-scale hierarchy boundary in inverse Mpc. */
+  double photon_q_scale; /* Large-scale photon order per q, Mpc. */
+  double neutrino_q_scale; /* Large-scale neutrino order per q, Mpc. */
+  double large_scale_neutrino_lmax; /* Large-scale massless limit before the massive floor. */
+  double minimum_lmax; /* Lowest open or flat hierarchy including octupole. */
+  double fluid_k_eta; /* Earliest k eta for massless fluid closure. */
+  double fluid_ell_margin; /* Orders below the cutoff for the fluid switch. */
+  double late_massive_lmax; /* Massive hierarchy after the nonrelativistic transition. */
+  double transfer_moment_factor; /* Increase in high-k massive moments for accurate transfers. */
+  double transfer_min_streaming_boost; /* Delay truncation on the acoustic scales in matter transfers. */
+  double streaming_k_eta; /* Earliest scaled k eta for the radiation streaming approximation. */
+  double photon_streaming_k; /* CMB photon streaming threshold in inverse Mpc. */
+  double end_visibility_fraction; /* Fraction of last-scattering probability before truncation. */
+  double matter_domination_ratio; /* Matter/radiation density ratio for the neutrino switch. */
+  double massive_fluid_min_am; /* Minimum a m/T for the massive fluid approximation. */
+  double massive_fluid_k_scale; /* Delay of the massive fluid switch per k, Mpc. */
+  double massive_fluid_max_a; /* Skip a switch that would occur too near today. */
+  double nonrelativistic_am; /* a m/T for restricting slow momentum hierarchies. */
+  size_t initial_unresolved_limit; /* Resolve the last few bins at initialization. */
+  double massive_resolution_am; /* a m/(q T) for resolving a momentum bin. */
+  double massive_horizon_fraction; /* Fraction of q eta at the nonrelativistic transition. */
+  double very_heavy_mass_ratio; /* Mass/temperature threshold for highly damped transfers. */
+  double very_heavy_multiplier; /* Extra high-precision moments for very heavy species. */
+  double tight_coupling_high_k_eta; /* Present-day k eta separating the release criteria. */
+  double tight_coupling_high_k_factor; /* High-k mean free path factor in CAMB. */
+} camb_hierarchy_policy_t;
+
+typedef struct {
+  double k_min_mpc_inv; /* Low-frequency endpoint of the dense power-law grid. */
+  double k_max_mpc_inv; /* High-frequency endpoint, k eta_0 close to 18000. */
+  unsigned k_nodes; /* Power-law or checkpoint nodes for dense angular predictions. */
+  unsigned lens_lmax; /* Minimum input multipole for dense lens remapping. */
+  unsigned limber_phi_lmin; /* First approximate lensing multipole on the dense grid. */
+  double linear_start_phase; /* k times sound-source distance at the start of uniform spacing. */
+  double linear_end_factor; /* End of the linear grid as a multiple of the requested lmax. */
+  double low_log_weight; /* Phase length per log k below the acoustic range. */
+  double high_log_weight; /* Phase length per log k above the acoustic range. */
+  double max_template_deflection; /* CAMB rejection limit for the extrapolated deflection power. */
+} cmb_projection_policy_t;
+
 /* Grouped numerical, algorithm, and runtime policies. The solver policy
  * remains mutable because model_inputs_t updates its production level at
  * runtime.
@@ -551,6 +615,9 @@ typedef struct {
     double linear_k_transition; /* Wavenumber threshold for linear-regime switching, h/Mpc. */
   } halofit;
 
+  const camb_hierarchy_policy_t camb_hierarchy;
+  const cmb_projection_policy_t cmb_projection;
+
   /* CAMB evolution and approximation thresholds. */
   const struct {
     size_t max_rk4_steps; /* Maximum requested RK4 integration steps. */
@@ -559,6 +626,7 @@ typedef struct {
     size_t default_angular_step_offset; /* Additive term in default angular-step estimate. */
     size_t min_angular_step_factor; /* Minimum angular resolution factor. */
     size_t max_bessel_ell; /* Maximum multipole supported by spherical-Bessel routines. */
+    double bessel_tail_widths; /* Airy widths retained beyond the turning point. */
     size_t bessel_series_terms; /* Terms retained in the small-argument Bessel series. */
     size_t bessel_recurrence_fixed_margin; /* Fixed safety margin for Bessel recurrence start. */
     size_t bessel_recurrence_ell_margin_factor; /* Multiplicative ell-dependent recurrence margin. */
@@ -619,6 +687,8 @@ typedef struct {
 
   /* CAMB neutrino table and momentum-grid controls. */
   const struct {
+    int mass_bisection_iterations; /* Iterations for CAMB mass-density inversion. */
+    double minimum_massive_density_ratio; /* Resolve mass above the radiation floor. */
     size_t thermal_node_count; /* Number of nodes in the thermal background table. */
     size_t momentum_step_count; /* Number of steps in the momentum integration grid. */
     double momentum_grid_step; /* Momentum-grid spacing in the dimensionless variable. */

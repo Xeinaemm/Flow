@@ -20,9 +20,13 @@ typedef struct planck_low_t planck_low_t;
  * The caller owns the streams. The returned object is owned by the caller.
  */
 planck_low_t *planck_low_load(FILE *commander, FILE *simall);
+/** Load any non-empty selection of Commander TT, SimAll EE and SimAll BB.
+ * A null stream omits that component. Use the paired release for EE+BB. */
+planck_low_t *planck_low_load_selected(FILE *commander, FILE *ee, FILE *bb);
 void planck_low_free(planck_low_t *data);
 
-/* Input is raw TT and EE C_l in microkelvin squared, indexed by ell.
+/* Input is raw TT, EE and BB C_l in microkelvin squared, indexed by ell.
+ * The two scores are Commander and the sum of the selected SimAll channels.
  * Negative infinity represents power outside the released likelihood domain.
  */
 int planck_low_score(const planck_low_t *data, const cmb_point_t *spectra,

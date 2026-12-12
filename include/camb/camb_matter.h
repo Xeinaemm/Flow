@@ -8,6 +8,7 @@ typedef struct {
   double cdm, baryon, photon, massless, massive, total, non_neutrino;
   double k2_weyl, newtonian_cdm_velocity, newtonian_baryon_velocity;
   double baryon_cdm_velocity;
+  double total_de; /* All density perturbations divided by matter density. */
 } camb_matter_transfer_t;
 
 /* Raw CAMB scalar transfers per unit primordial curvature. Unlike the
@@ -21,6 +22,18 @@ typedef struct {
   double total, gr_total, non_neutrino, gr_non_neutrino;
   double density_velocity, gr_density_velocity;
 } camb_matter_power_t;
+
+/** Evolve a grid once and return raw transfer rows, paired power, or both.
+ * The output layout is [epoch_count][k_count]. Provide primordial power
+ * when requesting power. Zero workers selects the serial path. */
+int camb_matter_grid(const cmb_cosmology_t *cosmology,
+		     const cmb_history_t *history,
+		     const camb_scalar_initial_condition_t *condition,
+		     const size_t *epochs, size_t epoch_count, const double *k,
+		     const transfer_power_t *primordial, size_t k_count,
+		     double step_scale, unsigned workers,
+		     camb_matter_power_t *out,
+		     camb_matter_transfer_t *transfers);
 
 /* Paired linear scalar power in Mpc^3. Output is [epoch_count][k_count].
  * Each epoch index selects a history node. k and epoch indices increase.

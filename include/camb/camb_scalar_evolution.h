@@ -15,6 +15,7 @@ typedef struct {
   camb_neutrino_stress_t massive;
   double dark_energy_contrast, dark_energy_velocity;
   double dark_energy_gamma; /* PPF closure variable for crossing models. */
+  double total_density_perturbation; /* All species in rho_crit(h=1) units. */
 } camb_scalar_sample_t;
 
 /* Evolve one flat LCDM scalar mode on a shared history, including one massive

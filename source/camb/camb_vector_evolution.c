@@ -33,18 +33,18 @@ static int vector_rhs(const struct vector_evolution *e, size_t index,
   const late_point_t *right = left + 1;
   const thermo_point_t *thermo = e->history->thermo + index;
   double eta = interpolate(left->eta, right->eta, fraction);
-  double a = interpolate(left->a, right->a, fraction);
+  camb_expansion_t expansion = camb_expansion_at(left, fraction);
+  double a = expansion.a;
   double scale = e->density_factor * a * a;
-  double photons =
-      scale * interpolate(left->rho_gamma, right->rho_gamma, fraction);
-  double neutrinos = scale * interpolate(left->rho_nu, right->rho_nu, fraction);
+  double matter_factor =
+      e->density_factor * left->a * left->a * expansion.ratio;
+  double photons = matter_factor * expansion.ratio * left->rho_gamma;
+  double neutrinos = matter_factor * expansion.ratio * left->rho_nu;
   camb_vector_background_t bg = {
-      .conformal_hubble = interpolate(left->conformal_hubble,
-				      right->conformal_hubble, fraction),
+      .conformal_hubble = expansion.conformal_hubble,
       .opacity = interpolate(thermo[0].opacity_mpc_inv,
 			     thermo[1].opacity_mpc_inv, fraction),
-      .baryon_density =
-	  scale * interpolate(left->rho_b, right->rho_b, fraction),
+      .baryon_density = matter_factor * left->rho_b,
       .photon_density = photons,
       .massless_density = neutrinos,
       .total_pressure =

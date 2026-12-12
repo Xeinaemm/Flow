@@ -125,6 +125,38 @@ out_free:
   return rc;
 }
 
+static int neutrino_heating(void)
+{
+  /* Match tests/reference/camb166.ini. The thermally broadened distribution
+   * must have the specified density today and N_eff in the radiation era. */
+  cmb_cosmology_t model = {67.4,  .0224, .12,	 .054, .06,
+			   3.046, .245,	 2.7255, 1.};
+  cmb_history_t h = {0};
+  if (cmb_history_build_early(&model, 1201, 1e-8, 200, &h))
+    return 1;
+  const double f = .875 * pow(4. / 11., 4. / 3.);
+  const late_point_t *first = h.background, *last = first + h.count - 1;
+  int failed =
+      !(fabs(h.massive_per_photon / f - 3.044 / 3.) < 1e-12 &&
+	fabs(h.summary.omega_nu_massless / (h.summary.omega_gamma * f) -
+	     2.0313333333333) < 1e-12 &&
+	fabs(h.summary.omega_nu_massive_today - .00064486657) < 1e-11 &&
+	fabs(first->rho_nu / first->rho_gamma - model.neff * f) < 1e-10 &&
+	fabs(last->rho_nu - h.summary.omega_nu_massless -
+	     h.summary.omega_nu_massive_today) < 1e-14 &&
+	h.neutrino_mass_ratio > 350. && h.neutrino_mass_ratio < 360.);
+  cmb_history_release(&h);
+  model.sum_mnu = 1e-5;
+  if (cmb_history_build(&model, 1201, &h))
+    return 1;
+  failed |= h.neutrino_mass_ratio != 0. || h.massive_per_photon != 0. ||
+	    h.summary.omega_nu_massive_today != 0. ||
+	    fabs(h.summary.omega_nu_massless / h.summary.omega_gamma -
+		 model.neff * f) > 1e-13;
+  cmb_history_release(&h);
+  return failed;
+}
+
 static int curved_history(void)
 {
   const cmb_cosmology_t cosmology = {.hubble = 67.4,
@@ -150,10 +182,9 @@ static int curved_history(void)
 int main(int argc, char **argv)
 {
   const test_case_t cases[] = {
-      TEST_CASE(reionization_history),
-      TEST_CASE(cpl_history),
-      TEST_CASE(exponential_history),
-      TEST_CASE(curved_history),
+      TEST_CASE(reionization_history), TEST_CASE(cpl_history),
+      TEST_CASE(exponential_history),  TEST_CASE(curved_history),
+      TEST_CASE(neutrino_heating),
   };
   return run_test_cases(argc, argv, cases, sizeof cases / sizeof cases[0]);
 }

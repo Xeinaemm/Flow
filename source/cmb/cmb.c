@@ -20,6 +20,8 @@
 #include <planck/planck_lensing.h>
 #include <planck/planck_fits.h>
 #include <planck/planck_plik.h>
+#include <planck/planck_plik_lite.h>
+#include <planck/planck_release.h>
 #include <provenance.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -175,8 +177,8 @@ int cmb_print_history(const cmb_options_t *options, double omk, double w0,
 }
 
 typedef struct {
-  const char *const *names;
-  double *values;
+  const char *names[PLANCK_PLIK_NUISANCE_COUNT];
+  double values[PLANCK_PLIK_NUISANCE_COUNT];
   int count;
 } Nuisance;
 
@@ -239,21 +241,55 @@ static FILE *open_planck_data(const char *root, const char *name)
   return file;
 }
 
-/** Score Commander and SimAll for both projected solutions. */
+static void close_product(FILE **files, size_t count)
+{
+  for (size_t i = 0; i < count; ++i)
+    if (files[i])
+      fclose(files[i]);
+}
+
+static int open_product(const char *root, planck_product_t product,
+			FILE **files)
+{
+  if (product.count > PLIK_FILE_COUNT)
+    return 1;
+  for (size_t i = 0; i < product.count; ++i) {
+    files[i] = open_planck_data(root, product.files[i].path);
+    if (!files[i]) {
+      fprintf(stderr, "Cannot read PR3 input %s\n", product.files[i].path);
+      close_product(files, i);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/** Score the selected low-ell channels for both projected solutions. */
 static int native_low_scores(const cmb_options_t *options,
+			     const planck_release_t *release,
 			     const cmb_point_t *const spectra[2],
 			     double scores[2][4])
 {
-  FILE *tt = open_planck_data(options->planck_root,
-			      PLANCK_COMMANDER "/lkl_0/_external/sigma.fits");
-  FILE *ee =
-      open_planck_data(options->planck_root, PLANCK_SIMALL "/lkl_0/probEE");
-  planck_low_t *data = planck_low_load(tt, ee);
-
+  FILE *tt = NULL, *images[SIMALL_FILE_COUNT] = {0};
+  if (release->commander.count) {
+    tt = open_planck_data(options->planck_root,
+			  release->commander.files[0].path);
+    if (!tt)
+      return 1;
+  }
+  int bb_only =
+      options->planck_low == CMB_LOW_BB || options->planck_low == CMB_LOW_TT_BB;
+  if (release->simall.count > (size_t)(SIMALL_FILE_COUNT - bb_only) ||
+      open_product(options->planck_root, release->simall, images + bb_only)) {
+    if (tt)
+      fclose(tt);
+    return 1;
+  }
+  planck_low_t *data =
+      planck_low_load_selected(tt, images[SIMALL_EE], images[SIMALL_BB]);
   if (tt)
     fclose(tt);
-  if (ee)
-    fclose(ee);
+  close_product(images, SIMALL_FILE_COUNT);
   if (!data) {
     fprintf(stderr, "Cannot load Planck PR3 low-ell data\n");
     return 1;
@@ -266,25 +302,21 @@ static int native_low_scores(const cmb_options_t *options,
   return failed;
 }
 
-/** Score the PR3 lensing reconstruction for both projected solutions. */
 static int native_lensing_scores(const cmb_options_t *options,
+				 planck_product_t product,
 				 const cmb_point_t *const spectra[2],
 				 double scores[2][4])
 {
-  static const char *const paths[] = {
-      PLANCK_PR3_LENSING "/bins",   PLANCK_PR3_LENSING "/cors",
-      PLANCK_PR3_LENSING "/cor0",   PLANCK_PR3_LENSING "/pp_hat",
-      PLANCK_PR3_LENSING "/siginv",
-  };
-  FILE *files[sizeof paths / sizeof paths[0]];
-
-  for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i)
-    files[i] = open_planck_data(options->planck_root, paths[i]);
-  planck_lensing_t *data =
-      planck_lensing_load(files[0], files[1], files[2], files[3], files[4]);
-  for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i)
-    if (files[i])
-      fclose(files[i]);
+  FILE *f[LENS_FILE_COUNT];
+  if (product.count != LENS_FILE_COUNT ||
+      open_product(options->planck_root, product, f))
+    return 1;
+  planck_lensing_t *data = (options->planck_lensing == CMB_LENSING_MARGINAL
+				? planck_lensing_load_marginal
+				: planck_lensing_load)(
+      f[LENS_BINS], f[LENS_RESPONSE], f[LENS_OFFSET], f[LENS_OBSERVED],
+      f[LENS_PRECISION]);
+  close_product(f, product.count);
   if (!data) {
     fprintf(stderr, "Cannot load Planck PR3 lensing data\n");
     return 1;
@@ -298,83 +330,105 @@ static int native_lensing_scores(const cmb_options_t *options,
   return failed;
 }
 
-/** Load Plik release inputs and score the two CMB solutions. */
-static int native_plik_scores(sqlite3 *db, const cmb_options_t *options,
+static int native_lite_scores(const cmb_options_t *options,
+			      planck_product_t product,
 			      const cmb_point_t *const spectra[2],
-			      double values[PLANCK_PLIK_NUISANCE_COUNT],
 			      double scores[2][4])
 {
-  static const char *const paths[] = {
-      "bin_lmin",
-      "bin_lmax",
-      "bin_ws",
-      "A_cmb",
-      "criterion_gauss_mask",
-      "criterion_gauss_ordering",
-      "Rq_hat",
-      "criterion_gauss_mat",
-      "component_12/im",
-      "component_12/w",
-      "component_12/other",
-      "component_1/template",
-      "component_2/template",
-      "component_3/template",
-      "component_5/template",
-      "component_6/template",
-      "component_9/template",
-      "component_10/template",
-      "component_11/template",
-  };
-  enum {
-    CHECK_SPECTRA = 3 * (CMB_HIGH_MIN_ELL + 1),
-    CHECK_COUNT = CHECK_SPECTRA + PLANCK_PLIK_NUISANCE_COUNT,
-    FIRST_TEMPLATE = 11,
-  };
-  const int check_axis = CHECK_COUNT;
-  FILE *files[sizeof paths / sizeof paths[0]] = {0};
-  FILE *check =
-      open_planck_data(options->planck_root, PLANCK_PR3_PLIK "/../check_param");
-  planck_plik_t *data = NULL;
-  double *reference = malloc(CHECK_COUNT * sizeof *reference);
-  Nuisance nuisance = {planck_plik_nuisance_names, values,
-		       PLANCK_PLIK_NUISANCE_COUNT};
-  int rc = 1;
-
-  if (!reference || planck_fits_image_header(check, 1, &check_axis) ||
-      planck_fits_read_f64(check, reference, CHECK_COUNT))
-    goto out_close;
-  memcpy(values, reference + CHECK_SPECTRA, sizeof *values * nuisance.count);
-  if (nuisance_overrides(db, options->nuisance, &nuisance))
-    goto out_close;
-  if (options->a_planck_set)
-    values[PLANCK_PLIK_NUISANCE_COUNT - 1] = options->a_planck;
-
-  for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i) {
-    char path[256];
-
-    snprintf(path, sizeof path, "%s/%s", PLANCK_PR3_PLIK, paths[i]);
-    files[i] = open_planck_data(options->planck_root, path);
-    if (!files[i])
-      goto out_close;
+  FILE *f[LITE_FILE_COUNT];
+  if (product.count != LITE_FILE_COUNT ||
+      open_product(options->planck_root, product, f))
+    return 1;
+  int polarization = options->planck_plik == CMB_PLIK_LITE_TTTEEE;
+  planck_plik_lite_t *data =
+      planck_plik_lite_load(f[LITE_MIN], f[LITE_MAX], f[LITE_WEIGHTS],
+			    f[LITE_OBSERVED], f[LITE_COVARIANCE], polarization);
+  close_product(f, product.count);
+  if (!data) {
+    fprintf(stderr, "Cannot load Planck PR3 Plik lite data\n");
+    return 1;
   }
+  size_t count = (size_t)options->lmax + 1;
+  int failed = planck_plik_lite_score(data, spectra[0], count,
+				      options->a_planck, &scores[0][3]) ||
+	       planck_plik_lite_score(data, spectra[1], count,
+				      options->a_planck, &scores[1][3]);
+  planck_plik_lite_free(data);
+  return failed;
+}
+
+/* The released check vector appends nuisance parameters to raw C_l. Read
+ * only these defaults, then apply explicit calibration last. */
+static int plik_parameters(sqlite3 *db, const cmb_options_t *options,
+			   FILE *check, Nuisance *nuisance)
+{
+  int tt = options->planck_plik == CMB_PLIK_TT;
+  int spectra = (tt ? 1 : 3) * (CMB_HIGH_MIN_ELL + 1);
+  nuisance->count =
+      tt ? PLANCK_PLIK_TT_NUISANCE_COUNT : PLANCK_PLIK_NUISANCE_COUNT;
+  for (int i = 0; i < nuisance->count; ++i)
+    nuisance->names[i] =
+	tt ? planck_plik_tt_nuisance_name(i) : planck_plik_nuisance_names[i];
+  int axis = spectra + nuisance->count;
+  if (planck_fits_image_header(check, 1, &axis) ||
+      fseek(check, (long)spectra * 8L, SEEK_CUR) ||
+      planck_fits_read_f64(check, nuisance->values, nuisance->count) ||
+      nuisance_overrides(db, options->nuisance, nuisance))
+    return 1;
+  if (options->a_planck_set)
+    nuisance->values[nuisance->count - 1] = options->a_planck;
+  return 0;
+}
+
+static int native_plik_scores(sqlite3 *db, const cmb_options_t *options,
+			      planck_product_t product,
+			      const cmb_point_t *const spectra[2],
+			      Nuisance *nuisance, double scores[2][4])
+{
+  int tt = options->planck_plik == CMB_PLIK_TT;
+  FILE *f[PLIK_FILE_COUNT];
+  if (product.count != (tt ? PLIK_TT_FILE_COUNT : PLIK_FILE_COUNT) ||
+      open_product(options->planck_root, product, f))
+    return 1;
+  size_t check = tt ? PLIK_TT_CHECK : PLIK_CHECK;
+  planck_plik_t *data = NULL;
+  int rc = 1;
+  if (plik_parameters(db, options, f[check], nuisance))
+    goto out_close;
   const planck_plik_products_t products = {
-      files[0], files[1], files[2], files[3], files[4],	 files[5],
-      files[6], files[7], files[8], files[9], files[10],
-  };
+      .bin_min = f[PLIK_BIN_MIN],
+      .bin_max = f[PLIK_BIN_MAX],
+      .weights = f[PLIK_WEIGHTS],
+      .mixing = f[PLIK_MIXING],
+      .mask = f[PLIK_MASK],
+      .order = f[PLIK_ORDER],
+      .observed = f[PLIK_OBSERVED],
+      .precision = f[PLIK_PRECISION],
+      .calibration_maps = f[PLIK_CAL_MAPS],
+      .calibration_weights = f[PLIK_CAL_WEIGHTS],
+      .calibration_pairs = f[PLIK_CAL_PAIRS]};
   const planck_plik_foregrounds_t foregrounds = {
-      files[11], files[12], files[13], files[14],
-      files[15], files[16], files[17], files[18],
-  };
-  data = planck_plik_load(&products);
+      .cib = f[PLIK_CIB],
+      .cib_sz = f[PLIK_CIB_SZ],
+      .thermal_sz = f[PLIK_THERMAL_SZ],
+      .kinetic_sz = f[PLIK_KINETIC_SZ],
+      .dust_tt = f[PLIK_DUST_TT],
+      .leakage = f[PLIK_LEAKAGE],
+      .noise_ee = tt ? NULL : f[PLIK_NOISE_EE],
+      .subpixel = f[tt ? PLIK_TT_SUBPIXEL : PLIK_SUBPIXEL]};
+  data = tt ? planck_plik_load_tt(&products) : planck_plik_load(&products);
   if (!data)
     goto out_close;
   for (size_t i = 0; i < 2; ++i) {
     if (i)
-      for (size_t k = FIRST_TEMPLATE; k < sizeof files / sizeof files[0]; ++k)
-	if (fseek(files[k], 0, SEEK_SET))
+      for (size_t k = PLIK_CIB; k < check; ++k)
+	if (fseek(f[k], 0, SEEK_SET))
 	  goto out_close;
-    if (planck_plik_evaluate(data, &foregrounds, spectra[i],
-			     (size_t)options->lmax + 1, values, &scores[i][3]))
+    size_t count = (size_t)options->lmax + 1;
+    if (tt ? planck_plik_evaluate_tt(data, &foregrounds, spectra[i], count,
+				     nuisance->values, &scores[i][3])
+	   : planck_plik_evaluate(data, &foregrounds, spectra[i], count,
+				  nuisance->values, &scores[i][3]))
       goto out_close;
   }
   rc = 0;
@@ -382,12 +436,7 @@ out_close:
   if (rc)
     fprintf(stderr, "Cannot score Planck PR3 Plik likelihood\n");
   planck_plik_free(data);
-  for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i)
-    if (files[i])
-      fclose(files[i]);
-  if (check)
-    fclose(check);
-  free(reference);
+  close_product(f, product.count);
   return rc;
 }
 
@@ -395,23 +444,40 @@ static char *json_object(sqlite3 *db, const char *text);
 
 static int planck_components(sqlite3 *db, const cmb_options_t *options,
 			     const cmb_point_t *const spectra[2],
-			     double scores[2][4], double *nuisance)
+			     double scores[2][4], Nuisance *nuisance,
+			     planck_release_t *release)
 {
   cmb_options_t calibrated = *options;
-
   if (!options->planck_root || options->lmax > CMB_HIGH_MAX_ELL ||
+      planck_release_select(options, release) ||
       (options->planck_low && options->lmax < PLANCK_LOW_MAX_MULTIPOLE) ||
       (options->planck_plik && options->lmax < CMB_HIGH_MIN_ELL) ||
-      (options->planck_lensing && options->lmax < PLANCK_PR3_LENSING_LMAX) ||
-      (options->planck_plik &&
-       native_plik_scores(db, options, spectra, nuisance, scores)))
+      (options->planck_lensing && options->lmax < PLANCK_PR3_LENSING_LMAX))
     return 1;
-  if (options->planck_plik)
-    calibrated.a_planck = nuisance[PLANCK_PLIK_NUISANCE_COUNT - 1];
+  if (options->planck_plik == CMB_PLIK_TTTEEE ||
+      options->planck_plik == CMB_PLIK_TT) {
+    if (native_plik_scores(db, options, release->plik, spectra, nuisance,
+			   scores))
+      return 1;
+    calibrated.a_planck = nuisance->values[nuisance->count - 1];
+  } else {
+    nuisance->count = 1;
+    nuisance->names[0] = "A_planck";
+    nuisance->values[0] = options->a_planck;
+    if (nuisance_overrides(db, options->nuisance, nuisance))
+      return 1;
+    if (options->a_planck_set)
+      nuisance->values[0] = options->a_planck;
+    calibrated.a_planck = nuisance->values[0];
+    if (options->planck_plik &&
+	native_lite_scores(&calibrated, release->plik, spectra, scores))
+      return 1;
+  }
   return (options->planck_low &&
-	  native_low_scores(&calibrated, spectra, scores)) ||
+	  native_low_scores(&calibrated, release, spectra, scores)) ||
 	 (options->planck_lensing &&
-	  native_lensing_scores(&calibrated, spectra, scores));
+	  native_lensing_scores(&calibrated, release->lensing, spectra,
+				scores));
 }
 
 int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
@@ -425,7 +491,9 @@ int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
   sqlite3 *db = NULL;
   int rc = 1;
   char *json = NULL;
-  double scores[2][4] = {0}, nuisance[PLANCK_PLIK_NUISANCE_COUNT];
+  double scores[2][4] = {0};
+  Nuisance nuisance;
+  planck_release_t release;
   const cmb_point_t *spectra[] = {lqc, gr};
   cmb_options_t settings = *options;
   if (!settings.a_planck_set && settings.a_planck == 0.)
@@ -436,7 +504,7 @@ int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
   if (!json)
     goto done;
   settings.nuisance = json;
-  if (planck_components(db, &settings, spectra, scores, nuisance))
+  if (planck_components(db, &settings, spectra, scores, &nuisance, &release))
     goto done;
   for (size_t i = 0; i < 2; ++i) {
     const double *s = scores[i];
@@ -455,28 +523,20 @@ static char *native_planck_scores(sqlite3 *db, const cmb_options_t *options,
 				  const cmb_point_t *const spectra[2])
 {
   static const char *const names[] = {"commander", "simall", "lensing", "plik"};
-  const int enabled[] = {options->planck_low, options->planck_low,
-			 options->planck_lensing, options->planck_plik};
-  double scores[2][4] = {0}, nuisance[PLANCK_PLIK_NUISANCE_COUNT];
-  char scope[48] = "planck-pr3";
-  if (planck_components(db, options, spectra, scores, nuisance))
+  double scores[2][4] = {0};
+  Nuisance nuisance;
+  planck_release_t release;
+  if (planck_components(db, options, spectra, scores, &nuisance, &release))
     return NULL;
-  if (options->planck_plik)
-    strcat(scope, "-plik");
-  if (options->planck_low)
-    strcat(scope, "-low-tt-ee");
-  if (options->planck_lensing)
-    strcat(scope, "-lensing");
+  const int enabled[] = {release.commander.count > 0, release.simall.count > 0,
+			 release.lensing.count > 0, release.plik.count > 0};
   sqlite3_str *json = sqlite3_str_new(db);
-
-  sqlite3_str_appendf(json, "{\"likelihood_scope\":\"%s\",\"fixed_nuisance\":{",
-		      scope);
-  if (options->planck_plik)
-    for (size_t i = 0; i < PLANCK_PLIK_NUISANCE_COUNT; ++i)
-      sqlite3_str_appendf(json, "%s\"%s\":%!.17g", i ? "," : "",
-			  planck_plik_nuisance_names[i], nuisance[i]);
-  else
-    sqlite3_str_appendf(json, "\"A_planck\":%!.17g", options->a_planck);
+  sqlite3_str_appendf(
+      json, "{\"likelihood_scope\":\"planck-pr3%s%s%s\",\"fixed_nuisance\":{",
+      release.plik_label, release.low_label, release.lensing_label);
+  for (int i = 0; i < nuisance.count; ++i)
+    sqlite3_str_appendf(json, "%s\"%s\":%!.17g", i ? "," : "",
+			nuisance.names[i], nuisance.values[i]);
   sqlite3_str_appendall(json, "},\"log_likelihood\":{");
   for (size_t i = 0; i < 2; ++i) {
     double total = 0.;
@@ -559,6 +619,140 @@ static char *json_object(sqlite3 *db, const char *text)
   return result;
 }
 
+/* Parse a saved --points record with the JSON reader already used by the
+ * CMB store. Require numeric, finite raw spectra, including signed TE, and
+ * consecutive multipoles in each solution. Ignore the run summary, previous
+ * scores and optional cross spectra so files can be replayed as emitted. */
+static int read_cmb_record(sqlite3_stmt *stmt, const char *line,
+			   cmb_point_t *rows[2], int next[2])
+{
+  static const char *const keys[] = {"event", "solution", "ell", "tt",
+				     "ee",    "bb",	  "te",	 "phi_phi"};
+  unsigned seen = 0;
+  double value[5];
+  int step, which = -1, point = 0, metadata = 0;
+  sqlite3_int64 ell = 0;
+  if (sqlite3_reset(stmt) != SQLITE_OK ||
+      sqlite3_bind_text(stmt, 1, line, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+    return 1;
+  while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+    const char *key = (const char *)sqlite3_column_text(stmt, 0);
+    const char *type = (const char *)sqlite3_column_text(stmt, 2);
+    if (!key || !type)
+      return 1;
+    if (!strcmp(key, "likelihood_scope"))
+      metadata = 1;
+    size_t i = 0;
+    while (i < sizeof keys / sizeof keys[0] && strcmp(key, keys[i]))
+      ++i;
+    if (i == sizeof keys / sizeof keys[0])
+      continue;
+    if (seen & (1u << i))
+      return 1;
+    seen |= 1u << i;
+    if (i < 2) {
+      const char *text = (const char *)sqlite3_column_text(stmt, 1);
+      if (!text || strcmp(type, "text") ||
+	  strlen(text) != (size_t)sqlite3_column_bytes(stmt, 1))
+	return 1;
+      if (i == 0) {
+	point = !strcmp(text, "cmb_point");
+	metadata =
+	    !strcmp(text, "cmb_c_scalar") || !strcmp(text, "cmb_prediction") ||
+	    !strcmp(text, "cmb_lens_cross") || !strcmp(text, "cmb_vectors");
+      } else {
+	for (int j = 0; j < 2; ++j)
+	  if (!strcmp(text, solutions[j]))
+	    which = j;
+      }
+    } else if (i == 2) {
+      if (strcmp(type, "integer"))
+	return 1;
+      ell = sqlite3_column_int64(stmt, 1);
+    } else {
+      if (strcmp(type, "integer") && strcmp(type, "real"))
+	return 1;
+      value[i - 3] = sqlite3_column_double(stmt, 1);
+      if (!isfinite(value[i - 3]))
+	return 1;
+    }
+  }
+  if (step != SQLITE_DONE)
+    return 1;
+  if (!point)
+    return !metadata;
+  if (seen != (1u << (sizeof keys / sizeof keys[0])) - 1 || which < 0 ||
+      ell != next[which] || ell > CMB_HIGH_MAX_ELL)
+    return 1;
+  rows[which][next[which]++] =
+      (cmb_point_t){value[0], value[1], value[2], value[3], value[4]};
+  return 0;
+}
+
+int cmb_print_planck_file(const cmb_options_t *options, const char *path)
+{
+  if (!path || !options ||
+      !(options->planck_low || options->planck_lensing || options->planck_plik))
+    return 1;
+  enum { capacity = CMB_HIGH_MAX_ELL + 1 };
+  FILE *fp = open_data(path);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  char *scores = NULL, *json = NULL;
+  char *line = malloc(CLI_FILE_READ_MAX + 1);
+  cmb_point_t *points = calloc(2 * capacity, sizeof *points);
+  int rc = 1, next[] = {2, 2};
+  size_t number = 0;
+  if (!fp || !line || !points || sqlite3_open(":memory:", &db) != SQLITE_OK ||
+      sqlite3_prepare_v2(db,
+			 "SELECT key, atom, type FROM json_each(?1) "
+			 "WHERE json_type(?1)='object'",
+			 -1, &stmt, NULL) != SQLITE_OK)
+    goto done;
+  cmb_point_t *rows[] = {points, points + capacity};
+  while (fgets(line, CLI_FILE_READ_MAX + 1, fp)) {
+    ++number;
+    const char *record = line;
+    if (number == 1 && !strncmp(record, "\xef\xbb\xbf", 3))
+      record += 3;
+    if (strspn(record, " \t\r\n") == strlen(record))
+      continue;
+    if ((!strchr(record, '\n') && !feof(fp)) ||
+	read_cmb_record(stmt, record, rows, next)) {
+      fprintf(stderr, "Invalid CMB spectrum record at line %zu\n", number);
+      goto done;
+    }
+  }
+  if (ferror(fp) || next[0] != next[1] || next[0] <= 2)
+    goto done;
+  cmb_options_t settings = *options;
+  settings.lmax = next[0] - 1;
+  json = json_object(db, options->nuisance ? options->nuisance : "{}");
+  if (!json)
+    goto done;
+  settings.nuisance = json;
+  const cmb_point_t *spectra[] = {rows[0], rows[1]};
+  scores = native_planck_scores(db, &settings, spectra);
+  if (!scores)
+    goto done;
+  rc = puts(scores) == EOF || fflush(stdout) || ferror(stdout);
+done:
+  if (rc)
+    fprintf(stderr,
+	    "Cannot score %s. Expected paired --points JSONL through "
+	    "the last multipole of each selected product.\n",
+	    path);
+  sqlite3_free(scores);
+  sqlite3_free(json);
+  sqlite3_finalize(stmt);
+  sqlite3_close(db);
+  if (fp)
+    fclose(fp);
+  free(line);
+  free(points);
+  return rc;
+}
+
 /** Canonical record of the scalar condition used for a C prediction. */
 static char *scalar_initial_json(const camb_scalar_initial_condition_t *initial)
 {
@@ -605,7 +799,8 @@ static char *configuration_json(const char *source_run,
     numerics = sqlite3_mprintf(
 	"\"k_min_mpc_inv\":%!.17g,\"k_max_mpc_inv\":%!.17g,\"k_nodes\":%d,"
 	"\"acoustic_grid\":%d,\"limber_phi_lmin\":%d,\"lens_template\":%d,"
-	"\"lens_lmax\":%d,\"tensors\":%d,\"halofit\":%d,\"log_agn_"
+	"\"full_radiation\":%d,\"lens_lmax\":%d,\"tensors\":%d,\"halofit\":%d,"
+	"\"log_agn_"
 	"temperature\":%!.17g,\"hmcode_baryon_concentration\":%!.17g,\"hmcode_"
 	"baryon_eta\":%!.17g,\"hmcode_baryon_eta_set\":%d,"
 	"\"halofit_min_kh\":%!.17g,\"halofit_min_kh_set\":%d,\"alens\":%!.17g,"
@@ -621,8 +816,9 @@ static char *configuration_json(const char *source_run,
 	"\"external_nonlinear_grid_sha256\":\"%s\",\"scalar_initial\":%s,",
 	projection->k_min, projection->k_max, (int)projection->k_count,
 	projection->acoustic_grid, (int)projection->limber_phi_lmin,
-	projection->lens_template, projection->lens_lmax, projection->tensors,
-	projection->halofit, projection->feedback.log_agn_temperature,
+	projection->lens_template, projection->full_radiation,
+	projection->lens_lmax, projection->tensors, projection->halofit,
+	projection->feedback.log_agn_temperature,
 	projection->feedback.baryon_concentration,
 	projection->feedback.baryon_eta, projection->feedback.baryon_eta_set,
 	projection->feedback.min_kh, projection->feedback.min_kh_set, alens,
@@ -869,20 +1065,22 @@ static int acoustic_k_grid(double k_min, double k_max, size_t count,
 {
   if (!(distance > 0.) || !isfinite(distance))
     return 1;
-  double lower = fmin(k_max, fmax(k_min, 40. / distance));
-  double upper = fmax(lower, fmin(k_max, 1.5 * lmax / distance));
-  double left = 40. * log(lower / k_min);
+  const cmb_projection_policy_t *grid = &policy_constants.cmb_projection;
+  double lower = fmin(k_max, fmax(k_min, grid->linear_start_phase / distance));
+  double upper =
+      fmax(lower, fmin(k_max, grid->linear_end_factor * lmax / distance));
+  double left = grid->low_log_weight * log(lower / k_min);
   double middle = distance * (upper - lower);
-  double right = 100. * log(k_max / upper);
+  double right = grid->high_log_weight * log(k_max / upper);
   k[0] = k_min;
   for (size_t i = 1; i + 1 < count; ++i) {
     double phase = (left + middle + right) * ((double)i / (count - 1));
     if (phase < left)
-      k[i] = k_min * exp(phase / 40.);
+      k[i] = k_min * exp(phase / grid->low_log_weight);
     else if (phase < left + middle)
       k[i] = lower + (phase - left) / distance;
     else
-      k[i] = upper * exp((phase - left - middle) / 100.);
+      k[i] = upper * exp((phase - left - middle) / grid->high_log_weight);
   }
   k[count - 1] = k_max;
   return 0;
@@ -1395,6 +1593,30 @@ static const char *halofit_label(camb_halofit_version_t version)
   }
 }
 
+/* CAMB Transfer_GetTransfer uses k/h for the first column and divides
+ * the twelve signed amplitudes by the physical k^2, including k^2 Weyl. */
+static char *append_matter_transfers(char *json, double k, double h,
+				     double weight,
+				     const camb_matter_transfer_t *lo,
+				     const camb_matter_transfer_t *hi)
+{
+#define TRANSFER(member)                                                       \
+  ((lo->member + weight * (hi->member - lo->member)) / (k * k))
+  char *result = sqlite3_mprintf(
+      "%z,\"transfers\":{\"k_h_mpc_inv\":%!.17g,\"cdm\":%!.17g,\"baryon\":%!."
+      "17g,"
+      "\"photon\":%!.17g,\"nu\":%!.17g,\"mass_nu\":%!.17g,\"total\":%!.17g,"
+      "\"no_nu\":%!.17g,\"total_de\":%!.17g,\"weyl\":%!.17g,\"v_cdm\":%!.17g,"
+      "\"v_b\":%!.17g,\"v_b_minus_v_c\":%!.17g}",
+      json, k / h, TRANSFER(cdm), TRANSFER(baryon), TRANSFER(photon),
+      TRANSFER(massless), TRANSFER(massive), TRANSFER(total),
+      TRANSFER(non_neutrino), TRANSFER(total_de), TRANSFER(k2_weyl),
+      TRANSFER(newtonian_cdm_velocity), TRANSFER(newtonian_baryon_velocity),
+      TRANSFER(baryon_cdm_velocity));
+#undef TRANSFER
+  return result;
+}
+
 int cmb_print_matter_power(const cmb_options_t *options,
 			   const derived_primordial_t *primordial,
 			   double redshift, int second_order,
@@ -1420,7 +1642,8 @@ int cmb_print_matter_power(const cmb_options_t *options,
       count > ANGULAR_GRID_MAX_NODES ||
       !(projection->k_min > 0. && projection->k_min < projection->k_max) ||
       !isfinite(projection->k_max) ||
-      !(cosmology->accuracy >= 1. && cosmology->accuracy <= 3.) ||
+      !(cosmology->accuracy >= CAMB_MIN_BOOST &&
+	cosmology->accuracy <= CAMB_MAX_BOOST) ||
       (power_law ? primordial != NULL : (!primordial || !primordial->rows)))
     return 1;
 
@@ -1428,6 +1651,9 @@ int cmb_print_matter_power(const cmb_options_t *options,
   if (cmb_spectra_history(options, projection->omk, projection->w0,
 			  projection->wa, &history))
     return 1;
+  history.high_precision_transfer = 1;
+  history.radiation = projection->full_radiation ? CAMB_RADIATION_FULL
+						 : CAMB_RADIATION_TRANSFER;
   double curvature = history.spatial_curvature;
   if (curvature > 0.) {
     count = closed_mode_range(curvature, k_min, k_max, 1., 0, &first_mode);
@@ -1445,11 +1671,14 @@ int cmb_print_matter_power(const cmb_options_t *options,
   double *k = malloc(count * sizeof *k);
   transfer_power_t *power = malloc(count * sizeof *power);
   camb_matter_power_t *linear = malloc(2 * count * sizeof *linear);
+  camb_matter_transfer_t *transfers =
+      projection->print_transfers ? malloc(2 * count * sizeof *transfers)
+				  : NULL;
   double *input = NULL;
   camb_second_order_ratio_t *ratios = NULL;
   camb_matter_amplitude_t *halofit = NULL;
   int rc = 1;
-  if (!k || !power || !linear)
+  if (!k || !power || !linear || (projection->print_transfers && !transfers))
     goto out;
   if (curvature > 0.) {
     for (size_t i = 0; i < count; ++i) {
@@ -1468,9 +1697,9 @@ int cmb_print_matter_power(const cmb_options_t *options,
   while (upper + 1 < history.count && history.background[upper].a < a)
     ++upper;
   const size_t epochs[] = {upper - 1, upper};
-  if (camb_matter_power_initial(cosmology, &history, options->scalar_initial,
-				epochs, 2, k, power, count,
-				1. / cosmology->accuracy, linear))
+  if (camb_matter_grid(cosmology, &history, options->scalar_initial, epochs, 2,
+		       k, power, count, 1. / cosmology->accuracy,
+		       projection->workers, linear, transfers))
     goto out;
 
   double left = history.background[upper - 1].a;
@@ -1528,6 +1757,9 @@ int cmb_print_matter_power(const cmb_options_t *options,
 	redshift, k[i], linear[i].total, linear[i].gr_total,
 	linear[i].non_neutrino, linear[i].gr_non_neutrino,
 	linear[i].density_velocity, linear[i].gr_density_velocity);
+    if (json && transfers)
+      json = append_matter_transfers(json, k[i], h, weight, transfers + i,
+				     transfers + count + i);
     if (!json)
       goto out;
     if (second_order) {
@@ -1595,6 +1827,7 @@ out:
   free(halofit);
   free(ratios);
   free(input);
+  free(transfers);
   free(linear);
   free(power);
   free(k);
@@ -1633,12 +1866,15 @@ static int project_c_scalar(const cmb_options_t *options,
       !(k_min > 0. && k_min < k_max) || !isfinite(k_max) || k_count < 3 ||
       !(k_count % 2) || k_count > ANGULAR_GRID_MAX_NODES || output_lmax < 2 ||
       input_lmax <= output_lmax || input_lmax > ANGULAR_GRID_MAX_ELL ||
-      !(cosmology->accuracy >= 1. && cosmology->accuracy <= 3.))
+      !(cosmology->accuracy >= CAMB_MIN_BOOST &&
+	cosmology->accuracy <= CAMB_MAX_BOOST))
     return 1;
   if (cmb_spectra_history(options, projection->omk, projection->w0,
 			  projection->wa, &history))
     goto out_free;
   history.limber_phi_lmin = projection->limber_phi_lmin;
+  history.radiation =
+      projection->full_radiation ? CAMB_RADIATION_FULL : CAMB_RADIATION_CMB;
   if (history.limber_phi_lmin == 1 ||
       history.limber_phi_lmin > ANGULAR_GRID_MAX_ELL ||
       (projection->acoustic_grid && history.spatial_curvature != 0.))
@@ -1844,13 +2080,15 @@ int cmb_print_c_scalar(const cmb_options_t *options,
       "{\"event\":\"cmb_c_scalar\",\"rows\":%d,\"k_min_mpc_inv\":%!.17g,"
       "\"k_max_mpc_inv\":%!.17g,\"k_nodes\":%d,\"lens_lmax\":%d,\"lmax\":"
       "%d,\"acoustic_grid\":%d,\"limber_phi_lmin\":%d,\"lens_template\":%d,"
+      "\"full_radiation\":%d,\"accuracy\":%!.17g,"
       "\"unlensed_tensors\":%s,\"lensing_model\":\"%s\",\"alens\":%!.17g,"
       "\"omk\":%!.17g,\"dark_energy_w0\":%!.17g,\"dark_energy_wa\":%!.17g,"
       "\"primordial_model\":\"%s\",\"primordial_record_sha256\":%s}",
       2 * (output_lmax - 1), projection->k_min, projection->k_max,
       (int)mode_count, projection->lens_lmax, output_lmax,
       projection->acoustic_grid, (int)projection->limber_phi_lmin,
-      projection->lens_template, projection->tensors ? "true" : "false",
+      projection->lens_template, projection->full_radiation,
+      options->cosmology.accuracy, projection->tensors ? "true" : "false",
       projection->external_nonlinear ? "external-ratio"
 				     : halofit_label(projection->halofit),
       projection->lensing_amplitude_set ? projection->lensing_amplitude : 1.,

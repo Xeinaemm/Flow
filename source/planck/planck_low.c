@@ -13,7 +13,8 @@ struct planck_low_t {
   double lower[PLANCK_LOW_MULTIPOLE_COUNT][PLANCK_LOW_MULTIPOLE_COUNT];
   double mu[PLANCK_LOW_MULTIPOLE_COUNT], min[PLANCK_LOW_MULTIPOLE_COUNT],
       max[PLANCK_LOW_MULTIPOLE_COUNT], offset;
-  double ee[PLANCK_LOW_MULTIPOLE_COUNT][PLANCK_SIMALL_BINS];
+  int commander;
+  double *ee, *bb;
 };
 
 static int skip_image_tail(FILE *file, size_t data_bytes, size_t read_bytes)
@@ -148,29 +149,54 @@ static int load_commander(FILE *file, planck_low_t *data)
   return !isfinite(data->offset);
 }
 
-planck_low_t *planck_low_load(FILE *commander, FILE *simall)
+static double *load_simall(FILE *file, int bins)
 {
-  const int axis[] = {PLANCK_LOW_MULTIPOLE_COUNT * PLANCK_SIMALL_BINS};
-  planck_low_t *data;
-
-  if (!commander || !simall)
+  const int count = PLANCK_LOW_MULTIPOLE_COUNT * bins;
+  if (planck_fits_image_header(file, 1, &count))
     return NULL;
-  data = calloc(1, sizeof *data);
-  if (!data)
+  double *table = malloc((size_t)count * sizeof *table);
+  if (!table || planck_fits_read_f64(file, table, count)) {
+    free(table);
     return NULL;
-  if (load_commander(commander, data) ||
-      planck_fits_image_header(simall, 1, axis))
-    goto out_free;
-  for (int row = 0; row < PLANCK_LOW_MULTIPOLE_COUNT; ++row)
-    if (planck_fits_read_f64(simall, data->ee[row], PLANCK_SIMALL_BINS))
-      goto out_free;
-  return data;
-out_free:
-  free(data);
-  return NULL;
+  }
+  return table;
 }
 
-void planck_low_free(planck_low_t *data) { free(data); }
+planck_low_t *planck_low_load_selected(FILE *commander, FILE *ee, FILE *bb)
+{
+  if (!commander && !ee && !bb)
+    return NULL;
+  planck_low_t *data = calloc(1, sizeof *data);
+  if (!data)
+    return NULL;
+  data->commander = commander != NULL;
+  if (ee)
+    data->ee = load_simall(ee, PLANCK_SIMALL_BINS);
+  if (bb)
+    data->bb = load_simall(bb, PLANCK_SIMALL_BB_BINS);
+  if ((commander && load_commander(commander, data)) || (ee && !data->ee) ||
+      (bb && !data->bb)) {
+    planck_low_free(data);
+    return NULL;
+  }
+  return data;
+}
+
+planck_low_t *planck_low_load(FILE *commander, FILE *simall)
+{
+  if (!commander || !simall)
+    return NULL;
+  return planck_low_load_selected(commander, simall, NULL);
+}
+
+void planck_low_free(planck_low_t *data)
+{
+  if (data) {
+    free(data->ee);
+    free(data->bb);
+    free(data);
+  }
+}
 
 static double simall_term(const double *probability, int bins, double dl)
 {
@@ -182,62 +208,48 @@ static double simall_term(const double *probability, int bins, double dl)
   return index < 0. || index >= bins ? -INFINITY : probability[(size_t)index];
 }
 
-static double simall_image_score(FILE *file, int polarization_b,
-				 const cmb_point_t *spectra, double a_planck)
-{
-  enum { BB_BINS = 2000 };
-  const int bins = polarization_b ? BB_BINS : PLANCK_SIMALL_BINS;
-  const int axis = PLANCK_LOW_MULTIPOLE_COUNT * bins;
-  double probability[PLANCK_SIMALL_BINS];
-  double score = 0.;
-
-  if (planck_fits_image_header(file, 1, &axis))
-    return NAN;
-  for (int ell = 2; ell <= PLANCK_LOW_MAX_MULTIPOLE; ++ell) {
-    if (planck_fits_read_f64(file, probability, bins))
-      return NAN;
-    double cl = polarization_b ? spectra[ell].bb : spectra[ell].ee;
-    double scale = ell * (ell + 1.) / two_pi / a_planck / a_planck;
-
-    score += simall_term(probability, bins, cl * scale);
-  }
-  return score;
-}
-
 int planck_simall_score(FILE *ee, FILE *bb, const cmb_point_t *spectra,
 			size_t count, double a_planck, double *score)
 {
-  if ((!ee && !bb) || !spectra || !score || count <= PLANCK_LOW_MAX_MULTIPOLE ||
+  if (!spectra || !score || count <= PLANCK_LOW_MAX_MULTIPOLE ||
       !isfinite(a_planck) || a_planck <= 0.)
     return 1;
-  double likelihood = ee ? simall_image_score(ee, 0, spectra, a_planck) : 0.;
-
-  if (bb)
-    likelihood += simall_image_score(bb, 1, spectra, a_planck);
-  if (isnan(likelihood) || likelihood == INFINITY)
-    return 1;
-  *score = likelihood;
-  return 0;
+  planck_low_t *data = planck_low_load_selected(NULL, ee, bb);
+  double values[2];
+  int rc = planck_low_score(data, spectra, count, a_planck, values);
+  planck_low_free(data);
+  if (!rc)
+    *score = values[1];
+  return rc;
 }
 
 int planck_low_score(const planck_low_t *data, const cmb_point_t *spectra,
 		     size_t count, double a_planck, double scores[2])
 {
-  double tt[PLANCK_LOW_MULTIPOLE_COUNT], ee = 0.;
+  double tt[PLANCK_LOW_MULTIPOLE_COUNT], ee = 0., bb = 0.;
 
   if (!data || !spectra || !scores || count <= PLANCK_LOW_MAX_MULTIPOLE ||
       !isfinite(a_planck) || a_planck <= 0.)
     return 1;
   for (int ell = 2; ell <= PLANCK_LOW_MAX_MULTIPOLE; ++ell) {
     double scale = ell * (ell + 1.) / two_pi / a_planck / a_planck;
-
-    tt[ell - 2] = spectra[ell].tt * scale;
-    if (!isfinite(tt[ell - 2]))
-      return 1;
-    ee += simall_term(data->ee[ell - 2], PLANCK_SIMALL_BINS,
-		      spectra[ell].ee * scale);
+    size_t i = (size_t)ell - 2;
+    if (data->commander) {
+      tt[i] = spectra[ell].tt * scale;
+      if (!isfinite(tt[i]))
+	return 1;
+    }
+    if (data->ee)
+      ee += simall_term(data->ee + i * PLANCK_SIMALL_BINS, PLANCK_SIMALL_BINS,
+			spectra[ell].ee * scale);
+    if (data->bb)
+      bb += simall_term(data->bb + i * PLANCK_SIMALL_BB_BINS,
+			PLANCK_SIMALL_BB_BINS, spectra[ell].bb * scale);
   }
-  scores[0] = commander_score(data, tt);
-  scores[1] = ee;
-  return isnan(scores[0]) || isnan(scores[1]) || ee == INFINITY;
+  double commander = data->commander ? commander_score(data, tt) : 0.;
+  if (isnan(commander) || isnan(ee + bb) || ee + bb == INFINITY)
+    return 1;
+  scores[0] = commander;
+  scores[1] = ee + bb;
+  return 0;
 }

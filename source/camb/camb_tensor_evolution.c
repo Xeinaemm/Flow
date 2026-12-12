@@ -9,21 +9,20 @@
 
 enum {
   moments = CAMB_TENSOR_DEFAULT_MOMENTS,
-  bins = CAMB_TENSOR_DEFAULT_BINS,
   photon_ix = 2,
   electric_ix = photon_ix + moments,
   magnetic_ix = electric_ix + moments,
   massless_ix = magnetic_ix + moments,
   massive_ix = massless_ix + moments,
-  tensor_state_size = massive_ix + bins * moments,
+  tensor_state_size = massive_ix + CAMB_NEUTRINO_MAX_BINS * moments,
 };
 
 struct tensor_evolution {
   const cmb_history_t *history;
   double k, mass, density_factor, massless_per_photon, massive_per_photon;
   double curvature, inverse_radius;
-  size_t active_moments;
-  camb_neutrino_node_t nodes[bins];
+  size_t active_moments, bins, state_size;
+  camb_neutrino_node_t nodes[CAMB_NEUTRINO_MAX_BINS];
   int tight;
 };
 
@@ -40,12 +39,12 @@ static int tensor_rhs(const struct tensor_evolution *e, size_t index,
   const late_point_t *right = left + 1;
   const thermo_point_t *thermo = e->history->thermo + index;
   double eta = interpolate(left->eta, right->eta, fraction);
-  double a = interpolate(left->a, right->a, fraction);
-  double photons = e->density_factor * a * a *
-		   interpolate(left->rho_gamma, right->rho_gamma, fraction);
+  camb_expansion_t expansion = camb_expansion_at(left, fraction);
+  double a = expansion.a;
+  double photons = e->density_factor * left->a * left->a * expansion.ratio *
+		   expansion.ratio * left->rho_gamma;
   camb_tensor_background_t background = {
-      .conformal_hubble = interpolate(left->conformal_hubble,
-				      right->conformal_hubble, fraction),
+      .conformal_hubble = expansion.conformal_hubble,
       .opacity = interpolate(thermo[0].opacity_mpc_inv,
 			     thermo[1].opacity_mpc_inv, fraction),
       .photon_density = photons,
@@ -67,12 +66,12 @@ static int tensor_rhs(const struct tensor_evolution *e, size_t index,
   const camb_tensor_derivatives_t dot = {dy + photon_ix, dy + electric_ix,
 					 dy + magnetic_ix, dy + massless_ix};
 
-  for (size_t j = 0; j < tensor_state_size; ++j)
+  for (size_t j = 0; j < e->state_size; ++j)
     dy[j] = 0.;
   if (e->mass > 0.) {
     double shear = 0.;
 
-    for (size_t q = 0; q < bins; ++q) {
+    for (size_t q = 0; q < e->bins; ++q) {
       size_t offset = massive_ix + q * moments;
       double speed = 1. / hypot(1., a * e->mass / e->nodes[q].q);
       shear += e->nodes[q].weight * speed * y[offset];
@@ -87,7 +86,7 @@ static int tensor_rhs(const struct tensor_evolution *e, size_t index,
     return 1;
   dy[0] = metric_dot.metric;
   dy[1] = metric_dot.shear;
-  for (size_t j = 0; j < tensor_state_size; ++j)
+  for (size_t j = 0; j < e->state_size; ++j)
     if (!isfinite(dy[j]))
       return 1;
   if (sample)
@@ -149,9 +148,13 @@ int camb_tensor_evolve(const cmb_cosmology_t *cosmology,
   if (history->neutrino_mass_ratio > 0.) {
     e.mass = history->neutrino_mass_ratio;
     e.massive_per_photon = history->massive_per_photon;
-    if (!isfinite(e.mass) || camb_neutrino_rule(1., e.nodes, bins))
+    double boost = fmax(CAMB_MIN_BOOST, cosmology->accuracy);
+    e.bins = camb_neutrino_count(boost);
+    if (!isfinite(e.mass) ||
+	camb_neutrino_rule(boost, e.nodes, CAMB_NEUTRINO_MAX_BINS))
       return 1;
   }
+  e.state_size = massive_ix + e.bins * moments;
   relativistic = e.massless_per_photon + e.massive_per_photon;
   if (camb_tensor_initial(&mode, eta0, relativistic / (1. + relativistic),
 			  &initial, y + massless_ix))
@@ -189,7 +192,7 @@ int camb_tensor_evolve(const cmb_cosmology_t *cosmology,
     if (camb_rk4_cell(cell_rhs, &e, i, span,
 		      policy_constants.camb_numerical.rk4_step_fraction *
 			  step_scale / rate,
-		      tensor_state_size, y, scratch))
+		      e.state_size, y, scratch))
       return 1;
   }
   return tensor_rhs(&e, history->count - 2, 1., y, scratch,

@@ -29,6 +29,43 @@ static int read_reference(FILE *fp, cmb_point_t *linear, cmb_point_t *mead)
   return 0;
 }
 
+static int selected_products(cmb_options_t options, const cmb_point_t *linear,
+			     const cmb_point_t *mead, size_t count)
+{
+  cmb_planck_loglike_t scores[2] = {0};
+  /* Full-score regression on the CAMB columns with A_planck fixed to 1.
+   * test_planck_low separately checks each product's release vector. */
+  const double expected[3][2] = {{-790.920125090, -789.987641682},
+				 {-703.129286681, -701.938620624},
+				 {-514.322816777, -513.236918103}};
+  options.planck_low = CMB_LOW_TT_EEBB;
+  options.planck_lensing = CMB_LENSING_MARGINAL;
+  options.a_planck_set = 1;
+  options.a_planck = 1.;
+  for (int i = CMB_PLIK_TT; i <= CMB_PLIK_LITE_TT; ++i) {
+    options.planck_plik = i;
+    if (cmb_planck_evaluate(&options, linear, mead, count, scores))
+      return 1;
+    for (int j = 0; j < 2; ++j) {
+      cmb_planck_loglike_t s = scores[j];
+      printf("PR3 variant %d, model %d: Commander %.12g SimAll %.12g "
+	     "lensing %.12g Plik %.12g total %.12g\n",
+	     i, j, s.commander, s.simall, s.lensing, s.plik, s.total);
+      if (!(fabs(s.total - expected[i - CMB_PLIK_TT][j]) < 1e-6) ||
+	  !(s.plik < 0.) || !(s.lensing < 0.) || !(s.simall < 0.) ||
+	  !(s.commander < 0.))
+	return 1;
+    }
+  }
+  options.planck_plik = CMB_PLIK_TT;
+  options.nuisance = "{\"calib_100P\":1}";
+  if (!cmb_planck_evaluate(&options, linear, mead, count, scores))
+    return 1;
+  options.nuisance = NULL;
+  options.planck_plik = 100;
+  return !cmb_planck_evaluate(&options, linear, mead, count, scores);
+}
+
 int main(int argc, char **argv)
 {
   enum { count = CMB_HIGH_MIN_ELL + 1 };
@@ -70,5 +107,5 @@ int main(int argc, char **argv)
 	  fabs(s.total - r.total) < 1e-6))
       return 1;
   }
-  return 0;
+  return selected_products(options, linear, mead, count);
 }

@@ -11,56 +11,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <threads.h>
+#include <camb/camb_parallel.h>
 
-enum {
-  matter_size = 4,
-  hierarchy_size = CAMB_PHOTON_MULTIPOLE_COUNT,
-  momentum_count = 3,
-  massless_offset = matter_size,
-  massive_offset = massless_offset + hierarchy_size,
-  dark_energy_offset = massive_offset + momentum_count * hierarchy_size,
-  photon_offset = dark_energy_offset + 2,
-  /* At boost 3 the reionization hierarchy reaches ell=96 for temperature
-   * and ell=48 for polarization. E starts at ell=2. */
-  max_state_size = photon_offset + 97 + 47,
-};
-
-struct evolution {
-  const cmb_history_t *history;
-  double k, mass, density_factor, ion_temperature_factor, massive_per_photon;
-  camb_neutrino_node_t nodes[momentum_count];
-  int tight, dark_energy_ppf;
-  size_t multipoles;
-  size_t photons, polarization, state_size;
-};
-
-/* CAMB GaugeInterface_EvolveScal hierarchy selection for accurate
- * polarization and reionization. Retain at least the standard Flow
- * hierarchy so callers requesting the first 17 photon moments still
- * receive evolved values. Closed harmonics stop at ell = nu-1. */
-static void photon_hierarchy(struct evolution *e, double boost)
-{
-  double curvature = e->history->spatial_curvature;
-  double q = sqrt(fmax(0., e->k * e->k + curvature));
-  boost = fmin(3., fmax(1., boost));
-  double temperature = round(11. * boost), polarization = temperature;
-  if (q < .05) {
-    double base = fmax(3., round(fmin(8., round(600. * q)) * boost));
-    temperature = 4. * base;
-    polarization = 2. * base;
-  }
-  temperature = fmax(hierarchy_size - 1, temperature);
-  polarization = fmax(hierarchy_size - 1, polarization);
-  if (curvature > 0.) {
-    double last = round(q / sqrt(curvature)) - 1.;
-    temperature = fmin(temperature, last);
-    polarization = fmin(polarization, last);
-  }
-  e->photons = (size_t)temperature + 1;
-  e->polarization = (size_t)polarization - 1;
-  e->state_size = photon_offset + e->photons + e->polarization;
-}
+#include <camb/camb_scalar_hierarchy.h>
 
 struct coefficients {
   camb_scalar_background_t background;
@@ -78,20 +31,27 @@ static double tight_polarization(const camb_scalar_metric_t *metric, double k,
   double rate = k / opacity;
   double slope = (opacity_dot / opacity) / opacity;
 
-  return metric->photon_quadrupole * (.25 - 5. / 56. * rate * rate) -
+  return metric->photon_quadrupole *
+	     (accepted_constants.cosmology.tight_e2_leading -
+	      accepted_constants.cosmology.tight_e2_mean_free_path2 * rate *
+		  rate) -
 	 metric->photon_quadrupole_dot / opacity *
-	     (5. / 8. + 25. / 16. * slope);
+	     (accepted_constants.cosmology.tight_e2_derivative +
+	      accepted_constants.cosmology.tight_e2_opacity * slope);
 }
 
-static struct coefficients coefficients(const struct evolution *e, size_t i,
+static struct coefficients coefficients(const camb_scalar_state_t *e, size_t i,
 					double fraction)
 {
   const late_point_t *left = e->history->background + i;
   const late_point_t *right = left + 1;
   const thermo_point_t *thermo = e->history->thermo + i;
-  double a = blend(left->a, right->a, fraction);
+  camb_expansion_t expansion = camb_expansion_at(left, fraction);
+  double a = expansion.a;
   double factor = e->density_factor * a * a;
-  double photon = factor * blend(left->rho_gamma, right->rho_gamma, fraction);
+  double matter_factor =
+      e->density_factor * left->a * left->a * expansion.ratio;
+  double photon = matter_factor * expansion.ratio * left->rho_gamma;
   double massless = photon * e->history->summary.omega_nu_massless /
 		    e->history->summary.omega_gamma;
   double slope = (thermo[1].opacity_mpc_inv - thermo[0].opacity_mpc_inv) /
@@ -101,6 +61,8 @@ static struct coefficients coefficients(const struct evolution *e, size_t i,
 	  ? e->history->dark_energy_w0 + e->history->dark_energy_wa * (1. - a)
 	  : -1.;
   double dark = blend(left->rho_lambda, right->rho_lambda, fraction);
+  double nu_pressure = photon * blend(left->p_nu / left->rho_gamma,
+				      right->p_nu / right->rho_gamma, fraction);
 
   return (struct coefficients){
       .a = a,
@@ -108,12 +70,9 @@ static struct coefficients coefficients(const struct evolution *e, size_t i,
       .dark_energy_density = factor * dark,
       .background =
 	  {
-	      .conformal_hubble = blend(left->conformal_hubble,
-					right->conformal_hubble, fraction),
-	      .cdm_density =
-		  factor * blend(left->rho_c, right->rho_c, fraction),
-	      .baryon_density =
-		  factor * blend(left->rho_b, right->rho_b, fraction),
+	      .conformal_hubble = expansion.conformal_hubble,
+	      .cdm_density = matter_factor * left->rho_c,
+	      .baryon_density = matter_factor * left->rho_b,
 	      .photon_density = photon,
 	      .massless_density = massless,
 	      .baryon_sound_speed2 =
@@ -123,15 +82,12 @@ static struct coefficients coefficients(const struct evolution *e, size_t i,
 	      .opacity = blend(thermo[0].opacity_mpc_inv,
 			       thermo[1].opacity_mpc_inv, fraction),
 	      .opacity_dot = slope,
-	      .total_pressure =
-		  photon / 3. +
-		  factor *
-		      (blend(left->p_nu, right->p_nu, fraction) + w * dark),
+	      .total_pressure = photon / 3. + nu_pressure + factor * w * dark,
 	  },
   };
 }
 
-static int rhs(const struct evolution *e, size_t index, double fraction,
+static int rhs(const camb_scalar_state_t *e, size_t index, double fraction,
 	       const double *y, double *dy, camb_scalar_sample_t *sample)
 {
   struct coefficients c = coefficients(e, index, fraction);
@@ -145,25 +101,53 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
     radial_inverse = inverse_radius / (curvature < 0. ? tanh(chi) : tan(chi));
   }
   camb_neutrino_mode_t mode = {e->k, curvature, radial_inverse};
-  camb_scalar_matter_t matter = {y[0], y[1], y[2], y[3]}, matter_dot;
+  camb_scalar_matter_t matter = {y[SCALAR_ETA_K], y[SCALAR_CDM],
+				 y[SCALAR_BARYON], y[SCALAR_BARYON_VELOCITY]},
+		       matter_dot;
   camb_scalar_metric_t metric;
   camb_scalar_stress_t additional = {0};
   camb_neutrino_stress_t massive = {0};
-  camb_neutrino_multipoles_t resolved[momentum_count];
   double normalization = 0., gamma_dot = 0.;
+  double rho_nu = 0., w_nu = 0.;
 
-  if (e->mass > 0.) {
-    for (size_t q = 0; q < momentum_count; ++q) {
-      const double *bin = y + massive_offset + q * hierarchy_size;
-      resolved[q] = (camb_neutrino_multipoles_t){bin[0], bin[1], bin[2], 0.};
-    }
-    if (camb_neutrino_stress(e->nodes, momentum_count, resolved, momentum_count,
-			     NULL, NULL, e->mass, c.a,
-			     c.background.conformal_hubble, &massive))
+  if (e->bins) {
+    if (e->massive_fluid)
+      camb_scalar_massive_background(e, e->history->background + index,
+				     fraction, &rho_nu, &w_nu);
+    if (camb_scalar_massive_stress(e, c.a, c.background.conformal_hubble,
+				   rho_nu, w_nu, y, NULL, &massive))
       return 1;
     normalization = c.background.photon_density * e->massive_per_photon;
     additional.density = normalization * massive.density;
     additional.flux = normalization * massive.flux;
+  }
+  /* CAMB's late radiation approximation replaces the fast oscillations
+   * by the matter-sourced solution. Keep the opacity correction in the
+   * photon monopole, including during reionization. */
+  size_t polarization_offset = SCALAR_PHOTON + e->photons;
+  const double *photon = y + SCALAR_PHOTON,
+	       *polarization = y + polarization_offset;
+  const double *massless = y + e->massless_offset;
+  double streaming_gamma[3] = {0}, streaming_nu[3] = {0}, zero = 0.;
+  if (e->no_massless || e->no_photons) {
+    double h = c.background.conformal_hubble;
+    double density = c.background.cdm_density * matter.cdm_contrast +
+		     c.background.baryon_density * matter.baryon_contrast +
+		     additional.density;
+    double z = (.5 * density / e->k + matter.eta_k) / h;
+    double dz = -h * z - .5 * density / e->k;
+    streaming_nu[0] = -4. * dz / e->k;
+    streaming_nu[1] = -4. / 3. * z;
+    if (e->no_massless)
+      massless = streaming_nu;
+    if (e->no_photons) {
+      streaming_gamma[0] = streaming_nu[0] - 4. * c.background.opacity *
+						 (matter.baryon_velocity + z) /
+						 e->k;
+      streaming_gamma[1] = streaming_nu[1];
+      photon = streaming_gamma;
+      polarization = &zero;
+    }
   }
   if (e->dark_energy_ppf) {
     /* CAMB DarkEnergyPPF with unit rest-frame sound speed. */
@@ -172,18 +156,18 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
     double density = additional.density +
 		     c.background.cdm_density * matter.cdm_contrast +
 		     c.background.baryon_density * matter.baryon_contrast +
-		     c.background.photon_density * y[photon_offset] +
-		     c.background.massless_density * y[massless_offset];
+		     c.background.photon_density * photon[0] +
+		     c.background.massless_density * massless[0];
     double flux = additional.flux +
 		  c.background.baryon_density * matter.baryon_velocity +
-		  c.background.photon_density * y[photon_offset + 1] +
-		  c.background.massless_density * y[massless_offset + 1];
+		  c.background.photon_density * photon[1] +
+		  c.background.massless_density * massless[1];
     double enthalpy = 3. * (h * h + curvature) + c.background.total_pressure -
 		      (1. + c.w) * c.dark_energy_density;
     double ck = policy_constants.camb_numerical.dark_energy_ppf_transition * k /
 		h,
 	   ck2 = ck * ck;
-    double gamma = y[dark_energy_offset];
+    double gamma = y[SCALAR_DARK_ENERGY];
 
     if (!(enthalpy > 0.) || !(kf1 > 0.))
       return 1;
@@ -206,66 +190,61 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
     additional.flux += dark_flux;
     additional.density += -2. * k * k * kf1 * gamma - 3. * h * dark_flux / k;
   } else if (e->history->dynamical_dark_energy) {
-    additional.density += c.dark_energy_density * y[dark_energy_offset];
+    additional.density += c.dark_energy_density * y[SCALAR_DARK_ENERGY];
     additional.flux +=
-	c.dark_energy_density * (1. + c.w) * y[dark_energy_offset + 1];
+	c.dark_energy_density * (1. + c.w) * y[SCALAR_DARK_VELOCITY];
   }
-  size_t polarization_offset = photon_offset + e->photons;
-  for (size_t j = 0; j < e->state_size; ++j)
-    dy[j] = 0.;
-  if (camb_scalar_rhs(&mode, &c.background, &matter, &additional,
-		      y + photon_offset, e->tight ? 2 : e->photons,
-		      y + polarization_offset, e->tight ? 0 : e->polarization,
-		      y + massless_offset, e->multipoles, e->tight, 0,
-		      &matter_dot, &metric, dy + photon_offset,
-		      dy + polarization_offset, dy + massless_offset))
+  memset(dy, 0, e->state_size * sizeof *dy);
+  if (camb_scalar_rhs(&mode, &c.background, &matter, &additional, photon,
+		      e->tight ? 2 : e->photons, polarization,
+		      e->tight ? 0 : e->polarization, massless,
+		      e->massless_count, e->tight, e->neutrino_fluid,
+		      &matter_dot, &metric, dy + SCALAR_PHOTON,
+		      dy + polarization_offset, dy + e->massless_offset))
     return 1;
-  dy[0] = matter_dot.eta_k;
-  dy[1] = matter_dot.cdm_contrast;
-  dy[2] = matter_dot.baryon_contrast;
-  dy[3] = matter_dot.baryon_velocity;
+  if (e->no_photons)
+    memset(dy + SCALAR_PHOTON, 0, (e->photons + e->polarization) * sizeof *dy);
+  if (e->no_massless)
+    memset(dy + e->massless_offset, 0, e->massless_count * sizeof *dy);
+  dy[SCALAR_ETA_K] = matter_dot.eta_k;
+  dy[SCALAR_CDM] = matter_dot.cdm_contrast;
+  dy[SCALAR_BARYON] = matter_dot.baryon_contrast;
+  dy[SCALAR_BARYON_VELOCITY] = matter_dot.baryon_velocity;
   if (e->dark_energy_ppf) {
-    dy[dark_energy_offset] = gamma_dot;
+    dy[SCALAR_DARK_ENERGY] = gamma_dot;
   } else if (e->history->dynamical_dark_energy) {
     /* CAMB DarkEnergyFluid with unit rest-frame sound speed. */
     double hubble = c.background.conformal_hubble;
-    double delta = y[dark_energy_offset], velocity = y[dark_energy_offset + 1];
+    double delta = y[SCALAR_DARK_ENERGY], velocity = y[SCALAR_DARK_VELOCITY];
     double enthalpy = 1. + c.w;
     double velocity_term = 3. * hubble * velocity / e->k;
 
-    dy[dark_energy_offset] =
+    dy[SCALAR_DARK_ENERGY] =
 	-3. * hubble * (1. - c.w) * (delta + enthalpy * velocity_term) -
 	enthalpy * e->k * (velocity + metric.expansion) +
 	velocity_term * e->history->dark_energy_wa * hubble * c.a;
     if (fabs(enthalpy) >
 	policy_constants.camb_numerical.dark_energy_minimum_enthalpy)
-      dy[dark_energy_offset + 1] =
+      dy[SCALAR_DARK_VELOCITY] =
 	  2. * hubble * velocity + e->k * delta / enthalpy;
   }
 
-  if (e->mass > 0.) {
-    for (size_t q = 0; q < momentum_count; ++q) {
-      size_t offset = massive_offset + q * hierarchy_size;
-      double speed = 1. / hypot(1., c.a * e->mass / e->nodes[q].q);
-      if (camb_neutrino_rhs(&mode, speed, metric.expansion, metric.shear,
-			    y + offset, e->multipoles, dy + offset))
-	return 1;
-      resolved[q].quadrupole_dot = dy[offset + 2];
-    }
-    if (sample && camb_neutrino_stress(e->nodes, momentum_count, resolved,
-				       momentum_count, NULL, NULL, e->mass, c.a,
-				       c.background.conformal_hubble, &massive))
+  if (e->bins) {
+    double h = c.background.conformal_hubble;
+    if (camb_scalar_massive_rhs(e, &mode, &metric, c.a, h, w_nu, y, dy) ||
+	(sample &&
+	 camb_scalar_massive_stress(e, c.a, h, rho_nu, w_nu, y, dy, &massive)))
       return 1;
   }
   if (sample) {
     double density = c.background.cdm_density * matter.cdm_contrast +
 		     c.background.baryon_density * matter.baryon_contrast +
-		     c.background.photon_density * y[photon_offset] +
-		     c.background.massless_density * y[massless_offset] +
+		     c.background.photon_density * photon[0] +
+		     c.background.massless_density * massless[0] +
 		     additional.density;
     double anisotropic =
 	c.background.photon_density * metric.photon_quadrupole +
-	c.background.massless_density * y[massless_offset + 2] +
+	c.background.massless_density * massless[2] +
 	normalization * massive.shear;
     double k = e->k, h = c.background.conformal_hubble;
     double weyl;
@@ -288,17 +267,16 @@ static int rhs(const struct evolution *e, size_t index, double fraction,
 	.metric = metric,
 	.massive = massive,
 	.weyl = weyl,
-	.dark_energy_contrast = e->dark_energy_ppf ? 0. : y[dark_energy_offset],
-	.dark_energy_gamma = e->dark_energy_ppf ? y[dark_energy_offset] : 0.,
-	.dark_energy_velocity = y[dark_energy_offset + 1],
-	.photon = {y[photon_offset], y[photon_offset + 1],
-		   metric.photon_quadrupole},
+	.total_density_perturbation = density / (e->density_factor * c.a * c.a),
+	.dark_energy_contrast = e->dark_energy_ppf ? 0. : y[SCALAR_DARK_ENERGY],
+	.dark_energy_gamma = e->dark_energy_ppf ? y[SCALAR_DARK_ENERGY] : 0.,
+	.dark_energy_velocity = y[SCALAR_DARK_VELOCITY],
+	.photon = {photon[0], photon[1], metric.photon_quadrupole},
 	.polarization_e2 =
 	    e->tight ? tight_polarization(&metric, e->k, c.background.opacity,
 					  c.background.opacity_dot)
-		     : y[polarization_offset],
-	.massless = {y[massless_offset], y[massless_offset + 1],
-		     y[massless_offset + 2]},
+		     : polarization[0],
+	.massless = {massless[0], massless[1], massless[2]},
     };
   }
   for (size_t j = 0; j < e->state_size; ++j)
@@ -313,7 +291,7 @@ static int cell_rhs(const void *e, size_t index, double fraction,
   return rhs(e, index, fraction, y, dy, NULL);
 }
 
-static int integrate_interval(const struct evolution *e, size_t index,
+static int integrate_interval(const camb_scalar_state_t *e, size_t index,
 			      double step_scale, double *y)
 {
   const double eta = e->history->background[index].eta;
@@ -321,7 +299,18 @@ static int integrate_interval(const struct evolution *e, size_t index,
   double rate = fmax(e->k, 1. / eta);
   struct coefficients left = coefficients(e, index, 0.);
   struct coefficients right = coefficients(e, index, 1.);
-  double scratch[5 * max_state_size];
+  double scratch[5 * SCALAR_MAX_STATE];
+
+  if (e->no_massless && e->no_photons && !e->history->dynamical_dark_energy) {
+    /* Only the baryon sound speed and the fastest remaining massive
+     * neutrino bin constrain the wave part of the time step now. */
+    double speed = sqrt(fmax(left.background.baryon_sound_speed2,
+			     right.background.baryon_sound_speed2));
+    if (e->bins)
+      speed = fmax(speed,
+		   1. / hypot(1., left.a * e->mass / e->nodes[e->bins - 1].q));
+    rate = fmax(left.background.conformal_hubble, e->k * speed);
+  }
 
   if (e->dark_energy_ppf) {
     double h = fmin(left.background.conformal_hubble,
@@ -358,13 +347,13 @@ static int integrate_interval(const struct evolution *e, size_t index,
 }
 
 static void store_photons(const camb_scalar_sample_t *sample,
-			  const double *state, const struct evolution *e,
+			  const double *state, const camb_scalar_state_t *e,
 			  size_t count, double *photon)
 {
   for (size_t ell = 0; ell < count; ++ell)
     photon[ell] = ell < 3			  ? sample->photon[ell]
 		  : e->tight || ell >= e->photons ? 0.
-						  : state[photon_offset + ell];
+						  : state[SCALAR_PHOTON + ell];
 }
 
 static int scalar_evolve(const cmb_cosmology_t *cosmology,
@@ -374,11 +363,10 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
 			 size_t photon_count, double *photon)
 {
   const double c = accepted_constants.late.light_km_s;
-  struct evolution e = {
-      .history = history, .k = k, .tight = 2, .multipoles = hierarchy_size};
+  camb_scalar_state_t e = {.history = history, .k = k, .tight = 2};
   camb_scalar_initial_t initial;
   camb_neutrino_mode_t mode = {k, 0., 0.};
-  double y[max_state_size] = {0}, scratch[max_state_size];
+  double y[SCALAR_MAX_STATE] = {0}, scratch[SCALAR_MAX_STATE];
   double radiation, matter, eta0, massive_rel, neutrino_rel;
 
   if (!history || !history->background || !history->thermo ||
@@ -402,11 +390,7 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
 	sqrt(mode.curvature) * history->background[history->count - 1].eta >=
 	    pi)
       return 1;
-    if (integer < hierarchy_size)
-      e.multipoles = (size_t)integer;
   }
-  photon_hierarchy(&e, cosmology->accuracy);
-  size_t polarization_offset = photon_offset + e.photons;
   eta0 = history->background[0].eta;
   if (!(eta0 > 0.) ||
       k * eta0 > policy_constants.camb_numerical.max_today_k_eta)
@@ -427,10 +411,16 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
 		cosmology->helium_y);
   if (history->neutrino_mass_ratio > 0.) {
     e.mass = history->neutrino_mass_ratio;
-    if (!isfinite(e.mass) || camb_neutrino_rule(1., e.nodes, momentum_count))
+    double boost = fmax(CAMB_MIN_BOOST, cosmology->accuracy);
+    e.bins = camb_neutrino_count(boost);
+    if (!isfinite(e.mass) ||
+	camb_neutrino_rule(boost, e.nodes, CAMB_NEUTRINO_MAX_BINS))
       return 1;
   }
   e.massive_per_photon = history->massive_per_photon;
+  if (camb_scalar_hierarchy_setup(&e, cosmology))
+    return 1;
+  size_t polarization_offset = SCALAR_PHOTON + e.photons;
   massive_rel = history->summary.omega_gamma * e.massive_per_photon;
   neutrino_rel = history->summary.omega_nu_massless + massive_rel;
   radiation = neutrino_rel + history->summary.omega_gamma;
@@ -442,26 +432,31 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
 			  condition ? condition->mode : CAMB_ADIABATIC,
 			  condition ? condition->weights : NULL, &initial))
     return 1;
-  y[0] = initial.matter.eta_k;
-  y[1] = initial.matter.cdm_contrast;
-  y[2] = initial.matter.baryon_contrast;
-  y[3] = initial.matter.baryon_velocity;
+  y[SCALAR_ETA_K] = initial.matter.eta_k;
+  y[SCALAR_CDM] = initial.matter.cdm_contrast;
+  y[SCALAR_BARYON] = initial.matter.baryon_contrast;
+  y[SCALAR_BARYON_VELOCITY] = initial.matter.baryon_velocity;
   for (size_t j = 0; j < 2; ++j)
-    y[photon_offset + j] = initial.photon[j];
+    y[SCALAR_PHOTON + j] = initial.photon[j];
+  for (size_t j = 0; j < 4 && j < e.massless_count; ++j)
+    y[e.massless_offset + j] = initial.massless[j];
   for (size_t j = 0; j < 4 && j < e.multipoles; ++j) {
-    y[massless_offset + j] = initial.massless[j];
-    for (size_t q = 0; q < momentum_count; ++q)
-      y[massive_offset + q * hierarchy_size + j] = initial.massless[j];
+    for (size_t q = 0; q < e.resolved; ++q)
+      y[e.massive_offset + q * e.multipoles + j] = initial.massless[j];
   }
   /* CAMB's second-order tight coupling ends when the mean free path
    * becomes appreciable on either the wave or conformal time scale.
    * The latter condition matters for modes outside the sound horizon. */
   double release_opacity =
       policy_constants.camb_numerical.tight_coupling_opacity_factor * k;
-  if (k * history->background[history->count - 1].eta > 500.)
-    release_opacity *= fmax(1., cosmology->accuracy) / (5. * .65);
+  if (k * history->background[history->count - 1].eta >
+      policy_constants.camb_hierarchy.tight_coupling_high_k_eta)
+    release_opacity *=
+	fmax(CAMB_MIN_BOOST, cosmology->accuracy) /
+	policy_constants.camb_hierarchy.tight_coupling_high_k_factor;
   for (size_t i = 0; i + 1 < history->count; ++i) {
-    if (rhs(&e, i, 0., y, scratch, samples + i))
+    if (camb_scalar_hierarchy_switch(&e, i, y) ||
+	rhs(&e, i, 0., y, scratch, samples + i))
       return 1;
     if (photon)
       store_photons(samples + i, y, &e, photon_count,
@@ -475,24 +470,27 @@ static int scalar_evolve(const cmb_cosmology_t *cosmology,
       double rate = k / opacity;
       double slope = (c.background.opacity_dot / opacity) / opacity;
       double pig_dot = samples[i].metric.photon_quadrupole_dot;
-      y[photon_offset + 2] = samples[i].metric.photon_quadrupole;
+      y[SCALAR_PHOTON + 2] = samples[i].metric.photon_quadrupole;
       y[polarization_offset] = samples[i].polarization_e2;
       if (e.photons > 3)
-	y[photon_offset + 3] =
-	    3. / 7. * rate *
-	    ((1. + slope) * y[photon_offset + 2] - pig_dot / opacity);
+	y[SCALAR_PHOTON + 3] =
+	    accepted_constants.cosmology.photon_octupole_factor * rate *
+	    ((1. + slope) * y[SCALAR_PHOTON + 2] - pig_dot / opacity);
       if (e.polarization > 1)
 	y[polarization_offset + 1] =
-	    3. / 7. * rate *
+	    accepted_constants.cosmology.photon_octupole_factor * rate *
 	    ((1. + slope) * y[polarization_offset] -
-	     .25 * (1. + 2.5 * slope) * pig_dot / opacity);
+	     accepted_constants.cosmology.tight_e2_leading *
+		 (1. + accepted_constants.cosmology.tight_e3_opacity * slope) *
+		 pig_dot / opacity);
       e.tight = 0;
     }
     if (integrate_interval(&e, i, step_scale, y))
       return 1;
   }
   size_t last = history->count - 1;
-  if (rhs(&e, last - 1, 1., y, scratch, samples + last))
+  if (camb_scalar_hierarchy_switch(&e, last, y) ||
+      rhs(&e, last - 1, 1., y, scratch, samples + last))
     return 1;
   if (photon)
     store_photons(samples + last, y, &e, photon_count,
@@ -692,7 +690,7 @@ struct mode_job {
   const double *k, *q, *dq;
   const int *ells;
   const size_t *epochs;
-  size_t k_count, ell_count, epoch_count, first, stride;
+  size_t k_count, ell_count, epoch_count;
   double step_scale, last_scattering;
   transfer_node_t *nodes;
   camb_matter_power_t *linear;
@@ -706,10 +704,10 @@ struct mode_job {
 
 /* Each nonlinear fit needs the entire k axis at one redshift. Partition
  * the epoch rows only after all evolution columns have finished. */
-static int nonlinear_epochs(void *context)
+static int nonlinear_epochs(const void *context, size_t first, size_t stride)
 {
   const struct mode_job *job = context;
-  for (size_t j = job->first; j < job->epoch_count; j += job->stride) {
+  for (size_t j = first; j < job->epoch_count; j += stride) {
     size_t offset = j * job->k_count;
     if (camb_matter_lensing_growth(
 	    job->cosmology, job->history, job->epochs + j, 1, job->k,
@@ -720,13 +718,13 @@ static int nonlinear_epochs(void *context)
   return 0;
 }
 
-static int nonlinear_modes(void *context)
+static int nonlinear_modes(const void *context, size_t first, size_t stride)
 {
   const struct mode_job *job = context;
   camb_matter_amplitude_t *column = malloc(job->epoch_count * sizeof *column);
   if (!column)
     return 1;
-  for (size_t i = job->first; i < job->k_count; i += job->stride) {
+  for (size_t i = first; i < job->k_count; i += stride) {
     for (size_t j = 0; j < job->epoch_count; ++j)
       column[j] = job->growth[j * job->k_count + i];
     if (camb_project_nonlinear_weyl_grid(
@@ -742,7 +740,7 @@ static int nonlinear_modes(void *context)
   return 0;
 }
 
-static int project_modes(void *context)
+static int project_modes(const void *context, size_t first, size_t stride)
 {
   const struct mode_job *job = context;
   const cmb_history_t *history = job->history;
@@ -771,7 +769,7 @@ static int project_modes(void *context)
   if (!samples || !temperature || !polter ||
       (lens_transfers && !epochs && !local_weyl))
     goto out_free;
-  for (size_t i = job->first; i < k_count; i += job->stride) {
+  for (size_t i = first; i < k_count; i += stride) {
     if (camb_scalar_evolve_initial(cosmology, history, k[i], condition,
 				   step_scale, samples) ||
 	camb_scalar_sources(history, k[i], samples, temperature, polter))
@@ -834,48 +832,6 @@ out_free:
   free(temperature);
   free(samples);
   return rc;
-}
-
-static int run_stage(struct mode_job *job, unsigned workers, size_t count,
-		     thrd_start_t stage)
-{
-  if (workers > count)
-    workers = (unsigned)count;
-  if (workers <= 1) {
-    job->stride = 1;
-    return stage(job);
-  }
-  if (workers > policy_constants.resource.workers)
-    return 1;
-  struct mode_job *jobs = malloc(workers * sizeof *jobs);
-  thrd_t *threads = malloc((workers - 1) * sizeof *threads);
-  int failed = 0;
-  if (!jobs || !threads) {
-    free(jobs);
-    free(threads);
-    return 1;
-  }
-  job->stride = workers;
-  unsigned started = 0;
-  for (unsigned i = 1; i < workers; ++i) {
-    jobs[i] = *job;
-    jobs[i].first = i;
-    if (thrd_create(threads + started, stage, jobs + i) != thrd_success) {
-      failed = 1;
-      break;
-    }
-    ++started;
-  }
-  if (!failed)
-    failed = stage(job);
-  for (unsigned i = 0; i < started; ++i) {
-    int status;
-    if (thrd_join(threads[i], &status) != thrd_success || status)
-      failed = 1;
-  }
-  free(threads);
-  free(jobs);
-  return failed;
 }
 
 /* CAMB CalcScalCls cross terms use the unlensed primary transfers.
@@ -1021,7 +977,7 @@ static int scalar_spectra_model(
 			 .feedback = feedback,
 			 .lens_transfers = lens_transfers,
 			 .weyl = weyl};
-  if (run_stage(&job, workers, k_count, project_modes))
+  if (camb_parallel_stage(&job, workers, k_count, project_modes))
     goto out_free;
   if (epochs) {
     if (external) {
@@ -1039,10 +995,10 @@ static int scalar_spectra_model(
       }
     } else {
       job.scalar_index = camb_matter_primordial_index(k, power, k_count);
-      if (run_stage(&job, workers, epoch_count, nonlinear_epochs))
+      if (camb_parallel_stage(&job, workers, epoch_count, nonlinear_epochs))
 	goto out_free;
     }
-    if (run_stage(&job, workers, k_count, nonlinear_modes))
+    if (camb_parallel_stage(&job, workers, k_count, nonlinear_modes))
       goto out_free;
   }
   for (size_t j = 0; j < ell_count; ++j)

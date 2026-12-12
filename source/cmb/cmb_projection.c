@@ -394,7 +394,8 @@ int camb_tensor_transfer_curved(unsigned ell, double q, double curvature,
     double eta = history->background[i].eta, x = k * (today - eta);
     double radial_t, radial_e, radial_b, value[3];
     double polarization =
-	(15. / 8.) * source[i].polter * thermo->visibility_mpc_inv;
+	accepted_constants.cosmology.photon_polarization_normalization *
+	source[i].polter * thermo->visibility_mpc_inv;
 
     if (!isfinite(x) || !isfinite(eta) || eta < 0. ||
 	(i && eta <= history->background[i - 1].eta))
@@ -405,7 +406,7 @@ int camb_tensor_transfer_curved(unsigned ell, double q, double curvature,
 	return 1;
     } else if (x < policy_constants.camb_numerical
 		       .bessel_small_argument_threshold) {
-      radial_t = 1. / 15.;
+      radial_t = accepted_constants.cosmology.radial_quadrupole_limit;
       for (unsigned j = 3; j <= ell && radial_t != 0.; ++j)
 	radial_t *= x / (2. * j + 1.);
       radial_e = (ell + 1.) * (ell + 2.) * radial_t;
@@ -618,7 +619,9 @@ int cmb_polarization_transfer_curved(unsigned ell, double q, double curvature,
        mode.inverse_radius * (today - history->background[0].eta) >= pi))
     return 1;
   k_radius = mode.sign ? curved_radial_coefficient(mode.sign, mode.nu, 1) : q;
-  normalization = (15. / 8.) * sqrt((ell - 1.) * ell * (ell + 1.) * (ell + 2.));
+  normalization =
+      accepted_constants.cosmology.photon_polarization_normalization *
+      sqrt((ell - 1.) * ell * (ell + 1.) * (ell + 2.));
   for (size_t i = 0; i < count; ++i) {
     double eta = history->background[i].eta;
     double distance = today - eta;
@@ -633,7 +636,7 @@ int cmb_polarization_transfer_curved(unsigned ell, double q, double curvature,
       /* Leading radial series divided by (k f_K)^2 at the observer. */
       kernel = mode.sign ? curved_radial_coefficient(mode.sign, mode.nu, 2) /
 			       k_radius / 15.
-			 : 1. / 15.;
+			 : accepted_constants.cosmology.radial_quadrupole_limit;
       for (unsigned j = 3; j <= ell && kernel != 0.; ++j) {
 	double argument =
 	    mode.sign ? x * curved_radial_coefficient(mode.sign, mode.nu, j)

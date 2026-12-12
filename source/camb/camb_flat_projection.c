@@ -10,8 +10,11 @@ static int radial_sequence(double x, int maximum, double *j)
 {
   int last = maximum;
   if (x < maximum)
-    last = (int)fmin(maximum, x + 32. + 16. * cbrt(x + 1.));
-  if (x < .5) {
+    last = (int)fmin(
+	maximum,
+	x + policy_constants.camb_numerical.bessel_recurrence_fixed_margin +
+	    policy_constants.camb_numerical.bessel_tail_widths * cbrt(x + 1.));
+  if (x < policy_constants.camb_numerical.bessel_series_transition) {
     for (int l = 0; l <= last; ++l)
       if (cmb_spherical_bessel(l, x, j + l))
 	return -1;
@@ -25,18 +28,26 @@ static int radial_sequence(double x, int maximum, double *j)
   if (match == last)
     return last;
   double next = 0., current = 1.;
-  int start = last + 32 + (int)(8. * cbrt(last + 1.));
+  int start =
+      last +
+      (int)policy_constants.camb_numerical.bessel_recurrence_fixed_margin +
+      (int)(policy_constants.camb_numerical
+		.bessel_recurrence_ell_margin_factor *
+	    cbrt(last + 1.));
   for (int l = start; l > match; --l) {
     if (l <= last)
       j[l] = current;
     double previous = ((2. * l + 1.) / x) * current - next;
     next = current;
     current = previous;
-    if (current > 1e100) {
-      current *= 1e-100;
-      next *= 1e-100;
+    if (current >
+	policy_constants.camb_numerical.bessel_recurrence_rescale_limit) {
+      current *=
+	  policy_constants.camb_numerical.bessel_recurrence_rescale_factor;
+      next *= policy_constants.camb_numerical.bessel_recurrence_rescale_factor;
       for (int m = l; m <= last; ++m)
-	j[m] *= 1e-100;
+	j[m] *=
+	    policy_constants.camb_numerical.bessel_recurrence_rescale_factor;
     }
   }
   double scale = j[match] / current;
@@ -118,10 +129,10 @@ int camb_project_flat_band(const cmb_history_t *history, double k,
 	sum[l].phi += phi * radial[l];
       continue;
     }
-    double kernel = 1. / 15.;
+    double kernel = accepted_constants.cosmology.radial_quadrupole_limit;
     for (int l = 2; l < last; ++l) {
       double j = radial[l], next = radial[l + 1], dj, d2j;
-      if (x < .5) {
+      if (x < policy_constants.camb_numerical.bessel_series_transition) {
 	if (cmb_bessel_derivatives(l, x, &j, &dj, &d2j))
 	  return 1;
       } else {
@@ -143,7 +154,9 @@ int camb_project_flat_band(const cmb_history_t *history, double k,
     if (nodes) {
       nodes[index].scalar_t = sum[l].t;
       nodes[index].scalar_e =
-	  sum[l].e * (15. / 8.) * sqrt((l - 1.) * l * (l + 1.) * (l + 2.));
+	  sum[l].e *
+	  accepted_constants.cosmology.photon_polarization_normalization *
+	  sqrt((l - 1.) * l * (l + 1.) * (l + 2.));
     }
     if (lens) {
       if (l > exact_max &&

@@ -32,8 +32,28 @@ typedef struct {
   unsigned limber_phi_lmin;
   int acoustic_grid;
   int print_lens_cross;
+  int print_transfers;
+  int full_radiation;
   int lens_template;
 } cmb_c_projection_t;
+
+/* Value 1 retains the original baseline selection in every family. */
+enum {
+  CMB_LOW_TT_EE = 1,
+  CMB_LOW_TT,
+  CMB_LOW_EE,
+  CMB_LOW_BB,
+  CMB_LOW_EEBB,
+  CMB_LOW_TT_BB,
+  CMB_LOW_TT_EEBB
+};
+enum { CMB_LENSING_FULL = 1, CMB_LENSING_MARGINAL };
+enum {
+  CMB_PLIK_TTTEEE = 1,
+  CMB_PLIK_TT,
+  CMB_PLIK_LITE_TTTEEE,
+  CMB_PLIK_LITE_TT
+};
 
 typedef struct {
   const cmb_c_projection_t *c_projection;
@@ -44,7 +64,9 @@ typedef struct {
   int (*cancelled)(void);
   cmb_cosmology_t cosmology;
   double a_planck;
-  int lmax, print_points, planck_low, planck_lensing, planck_plik;
+  int lmax, print_points;
+  /* Zero disables a family. Otherwise use the corresponding selection above. */
+  int planck_low, planck_lensing, planck_plik;
   int a_planck_set, exponential_reionization;
   const camb_exp_reionization_t *exponential_profile;
   double tanh_reionization_width;
@@ -65,6 +87,10 @@ typedef struct {
 int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
 			const cmb_point_t *gr, size_t count,
 			cmb_planck_loglike_t out[2]);
+
+/** Re-evaluate the selected PR3 products on a paired Flow --points JSONL
+ * stream. Both solutions must cover the same complete range from ell=2. */
+int cmb_print_planck_file(const cmb_options_t *options, const char *path);
 
 /** Print the CMB history and an optional BAO row at positive bao_redshift.
  * A zero bao_redshift omits the BAO row. Returns nonzero on failure.

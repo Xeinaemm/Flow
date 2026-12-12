@@ -178,6 +178,25 @@ int planck_plik_evaluate(const planck_plik_t *data,
 		       log_likelihood);
 }
 
+/* TT has a shorter check vector. Use the same mapping for its names,
+ * nuisance overrides and the expansion to the shared foreground model. */
+static const int tt_index[] = {
+    A_CIB_217,	       CIB_INDEX,	  XI_SZ_CIB,	     A_SZ,
+    PS_A_100_100,      PS_A_143_143,	  PS_A_143_217,	     PS_A_217_217,
+    KSZ_NORM,	       GAL545_A_100,	  GAL545_A_143,	     GAL545_A_143_217,
+    GAL545_A_217,      A_SBPX_100_100_TT, A_SBPX_143_143_TT, A_SBPX_143_217_TT,
+    A_SBPX_217_217_TT, CALIB_100T,	  CALIB_217T,	     A_PLANCK};
+_Static_assert(sizeof tt_index / sizeof tt_index[0] ==
+		   PLANCK_PLIK_TT_NUISANCE_COUNT,
+	       "Unexpected TT nuisance vector");
+
+const char *planck_plik_tt_nuisance_name(size_t index)
+{
+  return index < PLANCK_PLIK_TT_NUISANCE_COUNT
+	     ? planck_plik_nuisance_names[tt_index[index]]
+	     : NULL;
+}
+
 int planck_plik_evaluate_tt(
     const planck_plik_t *data, const planck_plik_foregrounds_t *foregrounds,
     const cmb_point_t *spectra, size_t count,
@@ -187,14 +206,9 @@ int planck_plik_evaluate_tt(
   if (!nuisance)
     return 1;
   double values[PLANCK_PLIK_NUISANCE_COUNT] = {0};
-  for (int i = 0; i <= GAL545_A_217; ++i)
-    values[i] = nuisance[i];
-  for (int i = 0; i < 4; ++i)
-    values[A_SBPX_100_100_TT + i] = nuisance[13 + i];
-  values[CALIB_100T] = nuisance[17];
-  values[CALIB_217T] = nuisance[18];
+  for (size_t i = 0; i < PLANCK_PLIK_TT_NUISANCE_COUNT; ++i)
+    values[tt_index[i]] = nuisance[i];
   values[A_POL] = 1.;
-  values[A_PLANCK] = nuisance[19];
   return evaluate_plik(data, foregrounds, spectra, count, values, 1,
 		       log_likelihood);
 }

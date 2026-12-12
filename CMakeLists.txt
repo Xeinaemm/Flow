@@ -128,7 +128,8 @@ add_parallel_test(registry_init invalid_paths bootstrap)
 add_parallel_test(schema seed_parity integrity)
 add_parallel_test(cmb_projection bessel_projection curved_radial_functions curved_source_projection
     temperature_sources lensing_source curved_polarization curved_temperature limber_source)
-add_parallel_test(cmb_history reionization_history cpl_history exponential_history curved_history)
+add_parallel_test(cmb_history reionization_history cpl_history exponential_history curved_history
+    neutrino_heating)
 add_parallel_test(camb_neutrino quadrature thermal_background perturbation_stress hierarchy_rhs
     fluid_approximation)
 add_parallel_test(camb_scalar hierarchy_rhs initial_conditions integrated_scalar dark_energy_fluid

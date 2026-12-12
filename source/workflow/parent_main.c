@@ -25,6 +25,7 @@
 #include <planck/planck_low.h>
 #include <planck/planck_lensing.h>
 #include <planck/planck_plik.h>
+#include <planck/planck_release.h>
 #include <provenance.h>
 #include <recombination.h>
 #include <refinement.h>
@@ -2624,9 +2625,13 @@ static int cmb_help(void)
        "M]\n"
        " [--neff N] [--helium-y Y]\n"
        " [--planck-data PATH] [--nuisance JSON_FILE]\n"
-       " [--spectra-only | --planck-pr3 | [--planck-low] [--planck-lensing]\n"
-       "[--planck-plik]] [--a-planck A]\n"
+       " [--spectra-only | --planck-pr3 | [--planck-low "
+       "[tt-ee|tt|ee|bb|eebb|tt-bb|tt-eebb]]\n"
+       " [--planck-lensing [full|marginal]] [--planck-plik "
+       "[ttteee|tt|lite-ttteee|lite-tt]]]\n"
+       " [--a-planck A]\n"
        " [--k-min K --k-max K] [--k-nodes N] [--lens-lmax L]\n"
+       " flow cmb --score-spectra POINTS.jsonl [Planck selections above]\n"
        " flow cmb --history-only [--temperature Tcmb] [--omk OK --w0 W --wa "
        "WA] [--reionization-exp] [--reionization-width DZ] "
        "[--no-second-helium-reionization] "
@@ -2680,7 +2685,8 @@ static int cmb_help(void)
        " [--acoustic-grid] [--limber-phi-lmin L] [--lens-template] "
        "[--lens-cross] [--workers N]\n"
        " flow cmb --matter-power Z --power-law --k-min K --k-max K "
-       "[--k-nodes N] [--second-order|--halofit|--nonlinear-ratio PATH] "
+       "[--k-nodes N] [--transfers] [--no-late-rad-truncation] "
+       "[--second-order|--halofit|--nonlinear-ratio PATH] "
        "[--sigma8|--sigma-r MPC_OVER_H] [--omk OK --w0 W --wa A]\n"
        " [--scalar-initial MODE | --initial-vector A,C,B,D,V]\n"
        " --halofit-model "
@@ -2705,7 +2711,7 @@ static int cmb_help(void)
 }
 
 typedef struct {
-  char *db, *run, *planck, *nuisance_file;
+  char *db, *run, *planck, *nuisance_file, *score_file;
   const char *refinements[CLI_SELECTIONS_MAX];
   size_t refinement_count;
   double factor, window, k_min, k_max, w0, wa, omk;
@@ -2713,10 +2719,10 @@ typedef struct {
   int history, spectra_only, history_only, c_scalar, lens_lmax, tensors;
   int vectors, vector_parameters, explicit_scalar;
   unsigned limber_phi_lmin;
-  int acoustic_grid, print_lens_cross, lens_template;
+  int acoustic_grid, print_lens_cross, lens_template, full_radiation;
   double vector_shear, magnetic_stress;
   camb_halofit_version_t halofit;
-  int second_order, matter_power;
+  int second_order, matter_power, print_transfers;
   double matter_redshift, sigma_radius, lensing_amplitude;
   int lensing_amplitude_set;
   camb_hmcode_feedback_t feedback;
@@ -2775,9 +2781,48 @@ static int parse_scalar_mode(const char *text, camb_scalar_initial_mode_t *out)
   return 1;
 }
 
+/* Each statistical family contributes at most one likelihood. Preserve
+ * the original no-argument defaults and reject conflicting selections. */
+static int select_planck_product(cmb_options_t *solver, const char *arg,
+				 const char *selection)
+{
+  static const char *const low[] = {
+      [CMB_LOW_TT_EE] = "tt-ee",     [CMB_LOW_TT] = "tt",
+      [CMB_LOW_EE] = "ee",	     [CMB_LOW_BB] = "bb",
+      [CMB_LOW_EEBB] = "eebb",	     [CMB_LOW_TT_BB] = "tt-bb",
+      [CMB_LOW_TT_EEBB] = "tt-eebb", NULL};
+  static const char *const lens[] = {
+      [CMB_LENSING_FULL] = "full", [CMB_LENSING_MARGINAL] = "marginal", NULL};
+  static const char *const plik[] = {[CMB_PLIK_TTTEEE] = "ttteee",
+				     [CMB_PLIK_TT] = "tt",
+				     [CMB_PLIK_LITE_TTTEEE] = "lite-ttteee",
+				     [CMB_PLIK_LITE_TT] = "lite-tt",
+				     NULL};
+  const char *const *labels;
+  int *mode;
+  if (!strcmp(arg, "--planck-low")) {
+    labels = low;
+    mode = &solver->planck_low;
+  } else if (!strcmp(arg, "--planck-lensing")) {
+    labels = lens;
+    mode = &solver->planck_lensing;
+  } else {
+    labels = plik;
+    mode = &solver->planck_plik;
+  }
+  int i = 1;
+  while (labels[i] && selection && strcmp(labels[i], selection))
+    ++i;
+  if (!labels[i] || (*mode && *mode != i))
+    return 1;
+  *mode = i;
+  return 0;
+}
+
 static int parse_cmb(int argc, char **argv, CmbCommand *command)
 {
   cmb_cosmology_t *c = &command->solver.cosmology;
+  int only_score_options = 1;
   const struct {
     const char *name;
     double *value;
@@ -2852,6 +2897,15 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     char *parameter;
     size_t real_index;
 
+    if (strcmp(arg, "--score-spectra") && strncmp(arg, "--planck-", 9) &&
+	strcmp(arg, "--a-planck") && strcmp(arg, "--nuisance"))
+      only_score_options = 0;
+    if (!strcmp(arg, "--score-spectra")) {
+      if (command->score_file || i + 1 == argc)
+	return 2;
+      command->score_file = argv[++i];
+      continue;
+    }
     if (!strcmp(arg, "--points")) {
       command->solver.print_points = 1;
       continue;
@@ -2979,6 +3033,14 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       command->sigma_selected = 1;
       continue;
     }
+    if (!strcmp(arg, "--no-late-rad-truncation")) {
+      command->full_radiation = 1;
+      continue;
+    }
+    if (!strcmp(arg, "--transfers")) {
+      command->print_transfers = 1;
+      continue;
+    }
     if (!strcmp(arg, "--second-order")) {
       command->second_order = 1;
       continue;
@@ -2992,22 +3054,25 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       command->spectra_only = 1;
       continue;
     }
-    if (!strcmp(arg, "--planck-plik")) {
-      command->solver.planck_plik = 1;
-      continue;
-    }
     if (!strcmp(arg, "--planck-pr3")) {
-      command->solver.planck_low = 1;
-      command->solver.planck_lensing = 1;
-      command->solver.planck_plik = 1;
+      if ((command->solver.planck_low &&
+	   command->solver.planck_low != CMB_LOW_TT_EE) ||
+	  (command->solver.planck_lensing &&
+	   command->solver.planck_lensing != CMB_LENSING_FULL) ||
+	  (command->solver.planck_plik &&
+	   command->solver.planck_plik != CMB_PLIK_TTTEEE))
+	return 2;
+      command->solver.planck_low = CMB_LOW_TT_EE;
+      command->solver.planck_lensing = CMB_LENSING_FULL;
+      command->solver.planck_plik = CMB_PLIK_TTTEEE;
       continue;
     }
-    if (!strcmp(arg, "--planck-lensing")) {
-      command->solver.planck_lensing = 1;
-      continue;
-    }
-    if (!strcmp(arg, "--planck-low")) {
-      command->solver.planck_low = 1;
+    if (!strcmp(arg, "--planck-low") || !strcmp(arg, "--planck-lensing") ||
+	!strcmp(arg, "--planck-plik")) {
+      const char *selection =
+	  i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : NULL;
+      if (select_planck_product(&command->solver, arg, selection))
+	return 2;
       continue;
     }
     if (i + 1 == argc)
@@ -3180,6 +3245,20 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
   int planck_likelihood =
       command->solver.planck_low || lensing_likelihood || plik_likelihood;
   int high_ell_likelihood = lensing_likelihood || plik_likelihood;
+  if (command->score_file) {
+    if (!only_score_options || !planck_likelihood ||
+	!(command->solver.a_planck > 0.) ||
+	(command->nuisance_file && !plik_likelihood)) {
+      fprintf(stderr, "--score-spectra requires Planck selections and a paired "
+		      "--points file, with no solver options\n");
+      return 2;
+    }
+    return 0;
+  }
+  if (command->full_radiation &&
+      (command->vectors || command->history_only || command->source_windows ||
+       command->line_21cm))
+    return 2;
   if (command->print_lens_cross &&
       (!command->explicit_scalar || command->spectra_only ||
        (planck_likelihood && !command->power_law)))
@@ -3208,8 +3287,8 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
    * the wider reference band unless the user supplied endpoints. */
   if (high_ell_likelihood && command->power_law && !command->k_min &&
       !command->k_max) {
-    command->k_min = 7.e-6;
-    command->k_max = 1.27;
+    command->k_min = policy_constants.cmb_projection.k_min_mpc_inv;
+    command->k_max = policy_constants.cmb_projection.k_max_mpc_inv;
   }
   /* Store checkpoint predictions by default. */
   if (!command->history_only && !command->c_scalar) {
@@ -3234,15 +3313,17 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     int dense = high_ell_likelihood && !command->k_nodes && !command->omk;
     if (!command->lens_lmax) {
       command->lens_lmax = command->solver.lmax + CMB_LENS_ELL_PADDING;
-      if (dense && command->lens_lmax < 3000)
-	command->lens_lmax = 3000;
+      if (dense &&
+	  command->lens_lmax < (int)policy_constants.cmb_projection.lens_lmax)
+	command->lens_lmax = (int)policy_constants.cmb_projection.lens_lmax;
     }
     if (dense) {
       command->acoustic_grid = 1;
       command->lens_template = 1;
-      command->k_nodes = 2049;
+      command->k_nodes = policy_constants.cmb_projection.k_nodes;
       if (!command->limber_phi_lmin)
-	command->limber_phi_lmin = 100;
+	command->limber_phi_lmin =
+	    policy_constants.cmb_projection.limber_phi_lmin;
     } else if (!command->k_nodes)
       command->k_nodes = high_ell_likelihood ? 257 : 33;
   }
@@ -3292,7 +3373,9 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
   if ((command->feedback.log_agn_temperature != 0. &&
        (command->halofit != CAMB_HALOFIT_MEAD2020_FEEDBACK ||
 	!(command->feedback.log_agn_temperature > 0.))) ||
-      !*command->db || (command->second_order && !command->matter_power) ||
+      !*command->db ||
+      ((command->second_order || command->print_transfers) &&
+       !command->matter_power) ||
       (command->sigma_selected &&
        (!command->matter_power || !(command->sigma_radius > 0.))) ||
       (command->solver.scalar_initial &&
@@ -3405,8 +3488,8 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       (!planck_likelihood && command->solver.a_planck != 1.) ||
       c->hubble <= 0. || c->omega_b <= 0. || c->omega_c <= 0. ||
       c->neff <= 0. || c->sum_mnu < 0. || c->tau < 0. || c->tau >= 1. ||
-      c->helium_y < 0. || c->helium_y >= 1. || c->accuracy < 1. ||
-      c->accuracy > 3.) {
+      c->helium_y < 0. || c->helium_y >= 1. || c->accuracy < CAMB_MIN_BOOST ||
+      c->accuracy > CAMB_MAX_BOOST) {
     fprintf(stderr, "Invalid CMB selection or cosmological input\n");
     return 2;
   }
@@ -3500,88 +3583,48 @@ out_release:
 }
 
 /** Check the selected PR3 products against the distributed baseline. */
-static int verify_planck_products(const char *root, int low, int lensing,
-				  int plik)
+static int verify_planck_products(const char *root,
+				  const cmb_options_t *options,
+				  char digest[SHA256_HEX_BUFFER])
 {
-  static const struct {
-    const char *file, *sha256;
-    int group;
-  } products[] = {
-      {"/" PLANCK_COMMANDER "/lkl_0/_external/sigma.fits",
-       "d5d3fcf06bffe5b770c62ff7ca8c4d6e57d4b8cb2916e4a39790d80d5933e06"
-       "9",
-       0},
-      {"/" PLANCK_SIMALL "/lkl_0/probEE",
-       "56fdac3e9e3705003084292b8483e26cfa4703b0a9968deebc4d21994f981db"
-       "e",
-       0},
-      {"/" PLANCK_PR3_LENSING "/bins",
-       "901417c6a19089105aabce2f07751b0d82cc628c34c50d5acae5f8c585a762e2", 1},
-      {"/" PLANCK_PR3_LENSING "/cors",
-       "eb07515afe07630d66716dc61e710325a37314860c1dd32b1487b829f9fc9957", 1},
-      {"/" PLANCK_PR3_LENSING "/cor0",
-       "d388564a52008b63130cb0618896335c127d7f8d8db1058b5ed76522393fb23a", 1},
-      {"/" PLANCK_PR3_LENSING "/pp_hat",
-       "bbf6d093e9c4df576ce2249b92561444c224c071bd461faf9b046185618e14a6", 1},
-      {"/" PLANCK_PR3_LENSING "/siginv",
-       "adfe0b9fe8bc2f4dd87bbc671e5fe5de247c0d8db47db532a3d8994a8a263015", 1},
-      {"/" PLANCK_PR3_PLIK "/bin_lmin",
-       "97c0cb892e0dea7a8a1ba01eaeb30c75c1d8014054d4b8520c5c4b04bdafc5ac", 2},
-      {"/" PLANCK_PR3_PLIK "/bin_lmax",
-       "2a0bb2b3ddbe6f0e3e99d4bb6729824936b4f8f3707cdf088e931464c66c43ac", 2},
-      {"/" PLANCK_PR3_PLIK "/bin_ws",
-       "5caf51c5acd23a36f3dc287b180df1be294fe9934a79933e93493c098f70265e", 2},
-      {"/" PLANCK_PR3_PLIK "/A_cmb",
-       "b0d1a04277d34d4566bed74ba7fdbe064cd26ead198cbc988fcf0ca0d6653a86", 2},
-      {"/" PLANCK_PR3_PLIK "/criterion_gauss_mask",
-       "499683fd567d223f17ab51a9eb0cb72e4b8c1fa8f27d87ccd26a5cbd869defc7", 2},
-      {"/" PLANCK_PR3_PLIK "/criterion_gauss_ordering",
-       "9c9feefa2d7539942dd75199204d102b374479355792a8d40a33597419ca2e55", 2},
-      {"/" PLANCK_PR3_PLIK "/Rq_hat",
-       "3c7a41f472e13243084a93f898736e395507a85065ab830bc2335af0242dd727", 2},
-      {"/" PLANCK_PR3_PLIK "/criterion_gauss_mat",
-       "0a55f9312da34bc606c17f7f38ffeda09c80ea2054f603c5770aa0390a176dee", 2},
-      {"/" PLANCK_PR3_PLIK "/component_12/im",
-       "ce6633ebf0cff6f303229c2113e3359c24c88d3544a8808d0f697e7b577a2854", 2},
-      {"/" PLANCK_PR3_PLIK "/component_12/w",
-       "11c13ddfaa10742188cef60fe0961bf93153f35638c2712c783f439745e79012", 2},
-      {"/" PLANCK_PR3_PLIK "/component_12/other",
-       "8bdf981444dfe45814f05b1ff3420b5dc3cec13b4df53f1c31edbda82b5eed14", 2},
-      {"/" PLANCK_PR3_PLIK "/component_1/template",
-       "161170a8873c439b8be75ce299c9894ff94f85642ceaa454b3cc93b007dc4a50", 2},
-      {"/" PLANCK_PR3_PLIK "/component_2/template",
-       "d8ee163d496c8a7ce37d728837667808b286abf4250a948df1bc80398d9f200c", 2},
-      {"/" PLANCK_PR3_PLIK "/component_3/template",
-       "faf9003b399e4b0d6343e510b086fe9c768ef836320b44fe027fd38b0e1e2986", 2},
-      {"/" PLANCK_PR3_PLIK "/component_5/template",
-       "44de34ddc818b6c28b2e884dcc0cd91eb5248f8537545011e6c8c932f07ea8e0", 2},
-      {"/" PLANCK_PR3_PLIK "/component_6/template",
-       "927364f3ca941a16947e5d98c6bd975857a53feec47b5e2d2f3a98694780d5ee", 2},
-      {"/" PLANCK_PR3_PLIK "/component_9/template",
-       "2692dbdbba737aedb6cf158c5f1390873a6e0c3300cda2c63f8b15ea591699ab", 2},
-      {"/" PLANCK_PR3_PLIK "/component_10/template",
-       "6d47e6f46c2e2266e791be658d8ce23230bee6ac4d00aa7f3977fed9fc3b2193", 2},
-      {"/" PLANCK_PR3_PLIK "/component_11/template",
-       "dafc24a13c83aefea94522f0c2782ad05fc6a4e17ab68b0f0817af543dca755a", 2},
-      {"/" PLANCK_PR3_PLIK "/../check_param",
-       "29c2562655fd6838636cf564a300a0da0f555e8831bf8810013fa72b64a09719", 2},
-  };
-  const int selected[] = {low, lensing, plik};
-
-  for (size_t i = 0; i < sizeof products / sizeof products[0]; ++i) {
-    if (!selected[products[i].group])
-      continue;
-    char hash[SHA256_HEX_BUFFER], *file = suffix_path(root, products[i].file);
-    int bad =
-	!file || file_hash(file, hash) || strcmp(hash, products[i].sha256);
-
-    free(file);
-    if (bad) {
-      fprintf(stderr, "Planck PR3 product failed verification: %s\n",
-	      products[i].file + 1);
-      return 1;
+  planck_release_t release;
+  if (planck_release_select(options, &release))
+    return 1;
+  const planck_product_t products[] = {release.commander, release.simall,
+				       release.lensing, release.plik};
+  /* The configuration records product selectors separately. Hash their
+   * ordered, fixed-length file digests independently of install path. */
+  size_t count = 0;
+  for (size_t j = 0; j < sizeof products / sizeof products[0]; ++j)
+    count += products[j].count;
+  unsigned char *hashes = malloc(count * SHA256_HEX_LENGTH);
+  char *dir = suffix_path(root, "/");
+  if (!dir || !hashes) {
+    free(dir);
+    free(hashes);
+    return 1;
+  }
+  size_t bytes = 0;
+  for (size_t j = 0; j < sizeof products / sizeof products[0]; ++j) {
+    for (size_t i = 0; i < products[j].count; ++i) {
+      const planck_input_t *input = products[j].files + i;
+      char hash[SHA256_HEX_BUFFER], *file = suffix_path(dir, input->path);
+      int bad = !file || file_hash(file, hash) || strcmp(hash, input->sha256);
+      free(file);
+      if (bad) {
+	fprintf(stderr, "Planck PR3 product failed verification: %s\n",
+		input->path);
+	free(dir);
+	free(hashes);
+	return 1;
+      }
+      memcpy(hashes + bytes, hash, SHA256_HEX_LENGTH);
+      bytes += SHA256_HEX_LENGTH;
     }
   }
+  free(dir);
+  digest_hex(hashes, bytes, digest);
+  free(hashes);
   return 0;
 }
 
@@ -3810,7 +3853,14 @@ static int cmb_cli(int argc, char **argv)
       return 1;
     }
   }
-  if (command.reionization_redshift_set)
+  /* CAMB transfer-only runs disable reionization. Retain explicit profiles
+   * for users who want late Thomson drag in the matter calculation. */
+  if (command.reionization_redshift_set ||
+      (command.matter_power && !command.reionization_tau_set &&
+       !command.solver.exponential_reionization &&
+       !command.solver.tanh_reionization_width && !command.helium_profile_set &&
+       !command.solver.reionization_fraction &&
+       !command.solver.omit_helium_second))
     command.solver.cosmology.tau = 0.;
   if (command.helium_profile_set) {
     if (!command.helium_start_set)
@@ -3872,6 +3922,8 @@ static int cmb_cli(int argc, char **argv)
       .acoustic_grid = command.acoustic_grid,
       .lens_template = command.lens_template,
       .print_lens_cross = command.print_lens_cross,
+      .print_transfers = command.print_transfers,
+      .full_radiation = command.full_radiation,
       .k_min = command.k_min,
       .k_max = command.k_max,
       .k_count = command.k_nodes,
@@ -3905,9 +3957,7 @@ static int cmb_cli(int argc, char **argv)
 	planck_dir ? suffix_path(planck_dir, "/baseline/plc_3.0")
 		   : sibling_path(self, "../obj/planck_data/baseline/plc_3.0");
     if (!planck_root ||
-	verify_planck_products(planck_root, command.solver.planck_low,
-			       command.solver.planck_lensing,
-			       command.solver.planck_plik)) {
+	verify_planck_products(planck_root, &command.solver, planck_sha)) {
       fprintf(stderr, "Extracted Planck PR3 data failed verification\n");
       goto out_close;
     }
@@ -3920,6 +3970,11 @@ static int cmb_cli(int argc, char **argv)
       command.solver.nuisance = nuisance;
     }
     command.solver.planck_root = planck_root;
+    command.solver.planck_sha256 = planck_sha;
+  }
+  if (command.score_file) {
+    rc = cmb_print_planck_file(&command.solver, command.score_file);
+    goto out_close;
   }
   if (command.power_law) {
     if (command.solver.cosmology.temperature == 0.)
