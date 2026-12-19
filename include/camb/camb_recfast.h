@@ -34,6 +34,23 @@ typedef struct {
   real_t k_d_mpc_inv; /* Photon diffusion wavenumber at z_star. */
 } camb_recfast_epochs_t;
 
+typedef struct camb_recfast_opacity camb_recfast_opacity_t;
+
+/** Keep the original ionization spline for later interpolation on CAMB's
+ * log-time grid. On success the caller owns *opacity and releases it
+ * with camb_recfast_opacity_free. Other arguments match camb_recfast_calculate. */
+int camb_recfast_with_opacity(const late_model_t *model, real_t helium_y,
+			      const camb_recfast_options_t *options,
+			      const real_t *a, size_t count,
+			      const late_point_t *background,
+			      thermo_point_t *out,
+			      camb_recfast_epochs_t *epochs,
+			      camb_recfast_opacity_t **opacity);
+
+/** Thomson opacity in inverse Mpc before reionization, at 0 < a <= 1. */
+real_t camb_recfast_opacity_at(const camb_recfast_opacity_t *opacity, real_t a);
+void camb_recfast_opacity_free(camb_recfast_opacity_t *opacity);
+
 /** Compute pre-reionization thermodynamics on ascending scale factors
  * ending at a = 1. NULL options select CAMB 1.6.6 RECFAST 1.5.2 defaults.
  * The optional background supplies conformal times on this axis.

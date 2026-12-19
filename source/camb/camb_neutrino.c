@@ -3,6 +3,7 @@
  * Copyright 2000-2025 Antony Lewis and Anthony Challinor.
  */
 #include <camb/camb_neutrino.h>
+#include <camb/camb_spline.h>
 #include <equations.h>
 #include <constants.h>
 #include <limits.h>
@@ -197,21 +198,6 @@ static void thermal_sample(real_t am, size_t steps, real_t step, real_t *rho,
   *pressure = momentum_integral(p, steps, step) / 3.;
 }
 
-/* Spline derivatives with respect to the uniformly spaced grid index. */
-static void thermal_slopes(const real_t *y, real_t *slope, const real_t *g,
-			   size_t count)
-{
-  const size_t last = count - 1;
-
-  slope[0] = (-10. * y[0] + 15. * y[1] - 6. * y[2] + y[3]) / 6.;
-  slope[last] =
-      (10. * y[last] - 15. * y[last - 1] + 6. * y[last - 2] - y[last - 3]) / 6.;
-  for (size_t i = 1; i < last; ++i)
-    slope[i] = g[i] * (3. * (y[i + 1] - y[i - 1]) - slope[i - 1]);
-  for (size_t i = last; i > 0; --i)
-    slope[i - 1] -= g[i - 1] * slope[i];
-}
-
 camb_neutrino_background_t *camb_neutrino_background_create(void)
 {
   const size_t thermal_nodes =
@@ -236,10 +222,11 @@ camb_neutrino_background_t *camb_neutrino_background_create(void)
   table->pressure_slope = malloc(thermal_nodes * sizeof *table->pressure_slope);
   table->density_curvature =
       malloc(thermal_nodes * sizeof *table->density_curvature);
-  g = calloc(thermal_nodes, sizeof *g);
+  g = malloc(thermal_nodes * sizeof *g);
   scratch = malloc(2 * (momentum_steps + 1) * sizeof *scratch);
   if (!table->density || !table->pressure || !table->density_slope ||
-      !table->pressure_slope || !table->density_curvature || !g || !scratch) {
+      !table->pressure_slope || !table->density_curvature || !scratch ||
+      camb_uniform_factors(g, thermal_nodes)) {
     free(g);
     free(scratch);
     camb_neutrino_background_free(table);
@@ -247,17 +234,15 @@ camb_neutrino_background_t *camb_neutrino_background_create(void)
   }
   real_t *rho = scratch, *p = scratch + momentum_steps + 1;
   for (size_t i = 0; i < thermal_nodes; ++i) {
-    if (i)
-      g[i] = REAL_C(1.) / (4. - g[i - 1]);
     thermal_sample(policy_constants.camb_neutrino.thermal_grid_min +
 		       i * policy_constants.camb_neutrino.thermal_grid_step,
 		   momentum_steps, momentum_step, rho, p, &table->density[i],
 		   &table->pressure[i]);
   }
-  thermal_slopes(table->density, table->density_slope, g, thermal_nodes);
-  thermal_slopes(table->pressure, table->pressure_slope, g, thermal_nodes);
-  thermal_slopes(table->density_slope, table->density_curvature, g,
-		 thermal_nodes);
+  camb_uniform_slopes(table->density, table->density_slope, g, thermal_nodes);
+  camb_uniform_slopes(table->pressure, table->pressure_slope, g, thermal_nodes);
+  camb_uniform_slopes(table->density_slope, table->density_curvature, g,
+		      thermal_nodes);
   free(g);
   free(scratch);
   return table;

@@ -7,6 +7,7 @@
 #include <constants.h>
 #include <equations.h>
 #include <flow_real.h>
+#include <stdlib.h>
 
 /* Differentiate the intensity and E quadrupole equations once. Combining
  * them before applying the collision term avoids a cancellation between
@@ -38,19 +39,26 @@ int camb_scalar_time_output(const camb_scalar_state_t *state, size_t index,
 {
   const cmb_history_t *history = state->history;
   const late_point_t *left = history->background + index;
-  real_t dt = left[1].eta - left[0].eta;
-  real_t depth = cmb_depth_at(history, index, fraction, b->opacity);
-  real_t transmission = equation_camb_transmission(depth);
-  const real_t *dd = history->opacity_ddot ? history->opacity_ddot
-					   : history->opacity_curvature;
-  const real_t *second = history->opacity_ddot_curvature;
-  real_t acceleration =
-      second ? equation_spline_value(dt, fraction, dd[index], dd[index + 1],
-				     second[index], second[index + 1])
-	     : equation_linear(dd[index], dd[index + 1], fraction);
+  real_t eta = equation_linear(left[0].eta, left[1].eta, fraction);
+  cmb_ionization_t ion;
+  if (cmb_ionization_at(history, eta, &ion)) {
+    /* Callers may supply an independent history without a log-time grid. */
+    const real_t *dd = history->opacity_ddot ? history->opacity_ddot
+					     : history->opacity_curvature;
+    const real_t *second = history->opacity_ddot_curvature;
+    real_t dt = left[1].eta - left[0].eta;
+    ion.opacity = b->opacity;
+    ion.derivative = b->opacity_dot;
+    ion.second =
+	second ? equation_spline_value(dt, fraction, dd[index], dd[index + 1],
+				       second[index], second[index + 1])
+	       : equation_linear(dd[index], dd[index + 1], fraction);
+    ion.transmission = equation_camb_transmission(
+	cmb_depth_at(history, index, fraction, b->opacity));
+  }
+  real_t transmission = ion.transmission;
   const camb_scalar_metric_t *metric = &sample->metric;
   real_t k = state->k, k2 = k * k;
-  real_t eta = equation_linear(left[0].eta, left[1].eta, fraction);
   real_t today = history->background[history->count - 1].eta;
   real_t curvature = history->spatial_curvature;
   real_t distance = equation_transverse_distance(curvature, today - eta);
@@ -68,12 +76,13 @@ int camb_scalar_time_output(const camb_scalar_state_t *state, size_t index,
 
   *out = (camb_time_sample_t){
       .a = camb_expansion_at(left, fraction).a,
+      .eta_mpc = eta,
       .eta_k = sample->matter.eta_k,
       .conformal_hubble = h,
       .growth = contrast != 0. ? contrast_dot / (h * contrast) : NAN,
       .massless_velocity = state->no_massless ? 0. : sample->massless[1],
-      .opacity_dot = b->opacity_dot,
-      .opacity_ddot = acceleration};
+      .opacity_dot = ion.derivative,
+      .opacity_ddot = ion.second};
   if (camb_matter_transfer_at(history, index, fraction, k, sample,
 			      &out->transfer))
     return 1;
@@ -90,10 +99,10 @@ int camb_scalar_time_output(const camb_scalar_state_t *state, size_t index,
 	  accepted_constants.cosmology.tight_e2_leading * pig;
       e2 = out->polarization_e2 -
 	   accepted_constants.cosmology.tight_e2_derivative * pig_dot /
-	       b->opacity;
+	       ion.opacity;
       e2_dot = accepted_constants.cosmology.tight_e2_leading * pig_dot *
 	       (1. + accepted_constants.cosmology.tight_e3_opacity *
-			 (b->opacity_dot / b->opacity) / b->opacity);
+			 (ion.derivative / ion.opacity) / ion.opacity);
     } else {
       if (state->photons > 3)
 	octupole_dot = dy[SCALAR_PHOTON + 3];
@@ -105,13 +114,13 @@ int camb_scalar_time_output(const camb_scalar_state_t *state, size_t index,
   real_t polter = equation_polarization_source(pig, e2);
   real_t polter_dot = equation_polarization_source(pig_dot, e2_dot);
   real_t polter_ddot = polarization_acceleration(
-      k, curvature, shear_dot, flux_dot, octupole_dot, e3_dot, b->opacity,
-      b->opacity_dot, polter, polter_dot);
-  real_t visibility = b->opacity * transmission;
+      k, curvature, shear_dot, flux_dot, octupole_dot, e3_dot, ion.opacity,
+      ion.derivative, polter, polter_dot);
+  real_t visibility = ion.opacity * transmission;
   out->visibility_dot =
-      transmission * equation_visibility_slope(b->opacity, b->opacity_dot);
+      transmission * equation_visibility_slope(ion.opacity, ion.derivative);
   out->visibility_ddot =
-      transmission * equation_visibility_curvature(b->opacity, b->opacity_dot,
+      transmission * equation_visibility_curvature(ion.opacity, ion.derivative,
 						   out->opacity_ddot);
   out->isw = 2. * sample->weyl_dot * transmission;
   out->monopole =
@@ -146,4 +155,84 @@ int camb_scalar_time_output(const camb_scalar_state_t *state, size_t index,
 	   (contrast == 0. || real_isfinite(out->growth)) &&
 	   real_isfinite(out->visibility_ddot) &&
 	   real_isfinite(out->visibility_dot));
+}
+
+typedef struct {
+  real_t eta;
+  size_t index;
+} requested_epoch_t;
+
+static int compare_epochs(const void *a, const void *b)
+{
+  const requested_epoch_t *left = a, *right = b;
+  return (left->eta > right->eta) - (left->eta < right->eta);
+}
+
+/* Never clamp an out-of-range request to a history endpoint. */
+static real_t epoch_time(const cmb_history_t *history, camb_time_axis_t axis,
+			 real_t value)
+{
+  const late_point_t *first = history->background;
+  const late_point_t *last = first + history->count - 1;
+  if (!real_isfinite(value))
+    return NAN;
+  if (axis == CAMB_TIME_CONFORMAL_MPC)
+    return value >= first->eta && value <= last->eta ? value : NAN;
+  if (axis != CAMB_TIME_REDSHIFT || value < 0.)
+    return NAN;
+  real_t a = equation_scale_factor(value);
+  return a >= first->a && a <= last->a ? cmb_history_age_at(history, a) : NAN;
+}
+
+int camb_scalar_evolution_samples(
+    const cmb_cosmology_t *cosmology, const cmb_history_t *history, real_t k,
+    const camb_scalar_initial_condition_t *condition, real_t step_scale,
+    const camb_evolution_grid_t *grid, camb_time_sample_t *out,
+    camb_time_sample_t *today)
+{
+  if (!history || !history->background || history->count < 2 || !grid ||
+      !grid->values || !grid->count || !out ||
+      grid->count >= SIZE_MAX / sizeof *out)
+    return 1;
+
+  size_t capacity = grid->count + (today != NULL);
+  requested_epoch_t *epochs = malloc(grid->count * sizeof *epochs);
+  real_t *times = malloc(capacity * sizeof *times);
+  camb_time_sample_t *samples = malloc(capacity * sizeof *samples);
+  int rc = 1;
+  if (!epochs || !times || !samples)
+    goto done;
+
+  for (size_t i = 0; i < grid->count; ++i) {
+    real_t eta = epoch_time(history, grid->axis, grid->values[i]);
+    if (!real_isfinite(eta))
+      goto done;
+    epochs[i] = (requested_epoch_t){eta, i};
+  }
+  qsort(epochs, grid->count, sizeof *epochs, compare_epochs);
+
+  /* Evolve once, in chronological order, then restore the caller's order. */
+  size_t count = 0;
+  for (size_t i = 0; i < grid->count; ++i)
+    if (!count || epochs[i].eta != times[count - 1])
+      times[count++] = epochs[i].eta;
+  real_t present = history->background[history->count - 1].eta;
+  if (today && times[count - 1] < present)
+    times[count++] = present;
+  if (camb_scalar_time_evolution_at(cosmology, history, k, condition,
+				    step_scale, times, count, samples))
+    goto done;
+  for (size_t i = 0, j = 0; i < grid->count; ++i) {
+    if (epochs[i].eta != times[j])
+      ++j;
+    out[epochs[i].index] = samples[j];
+  }
+  if (today)
+    *today = samples[count - 1];
+  rc = 0;
+done:
+  free(samples);
+  free(times);
+  free(epochs);
+  return rc;
 }

@@ -16,6 +16,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
         reionization_fixed_redshift
         recfast
         evolution
+        evolution_samples
         recombination_epochs
         cmb_bao
         saha_equilibrium
@@ -382,6 +383,47 @@ macro(cli_cmb_bao)
     endforeach()
 endmacro()
 
+macro(cli_evolution_samples)
+    # Pinned linear reference, k=0.12 Mpc^-1. Include one time away from
+    # a history node with all 32 input digits, and a duplicate after it.
+    set(extra 300.12567890123456789012345678912)
+    run("\"sampling\":\"conformal_time\"" cmb --evolution-k 0.12 --accuracy 2
+        --evolution-eta "281.01023303634,270.487634538037,${extra},281.01023303634")
+    string(REGEX MATCHALL "\\{\"event\":\"cmb_evolution_point\",[^\n]+" rows "${last_output}")
+    list(LENGTH rows count)
+    list(GET rows 0 peak)
+    list(GET rows 1 earlier)
+    list(GET rows 2 between)
+    list(GET rows 3 repeated)
+    string(FIND "${between}" "\"eta_mpc\":${extra}," exact_time)
+    string(JSON tt GET "${peak}" T_source)
+    string(JSON ee GET "${earlier}" E_source)
+    string(JSON total GET "${earlier}" transfers total)
+    if(NOT count EQUAL 4 OR NOT repeated STREQUAL peak OR exact_time LESS 0 OR
+       tt LESS -0.006669 OR tt GREATER -0.006668 OR
+       ee LESS 5.505e-10 OR ee GREATER 5.507e-10 OR
+       total LESS 24.658 OR total GREATER 24.661)
+        message(FATAL_ERROR "Unexpected evolution at selected times\n${last_output}")
+    endif()
+    # The first requested redshift is today, followed by recombination.
+    run("\"sampling\":\"redshift\"" cmb --evolution-k 0.12 --accuracy 2
+        --evolution-z 0,1086.973907441885,2,1086.973907441885)
+    string(REGEX MATCHALL "\\{\"event\":\"cmb_evolution_point\",[^\n]+" rows "${last_output}")
+    list(GET rows 0 today)
+    list(GET rows 1 peak)
+    list(GET rows 2 late)
+    list(GET rows 3 repeated)
+    string(JSON a_today GET "${today}" a)
+    string(JSON eta GET "${peak}" eta_mpc)
+    string(JSON a GET "${late}" a)
+    string(JSON z GET "${late}" requested_z)
+    if(NOT repeated STREQUAL peak OR NOT a_today EQUAL 1 OR NOT z EQUAL 2 OR
+       eta LESS 281.009 OR eta GREATER 281.012 OR
+       a LESS 0.333333 OR a GREATER 0.333334)
+        message(FATAL_ERROR "Unexpected redshift evolution\n${last_output}")
+    endif()
+endmacro()
+
 macro(cli_evolution)
     run("\"event\":\"cmb_evolution_point\"" cmb --evolution-k 0.12 --accuracy 2 --points)
     string(REGEX MATCH "^[^\n]+" summary "${last_output}")
@@ -405,7 +447,12 @@ macro(cli_evolution)
         --no-late-rad-truncation --sum-mnu 0)
     foreach(bad IN ITEMS "--evolution-k;0" "--evolution-k;-0.1" "--evolution-k;0.1;--history-only"
         "--evolution-k;0.1;--evolution-k;0.2" "--evolution-k;0.1;--power-law"
-        "--evolution-k;0.1;--matter-power;0" "--evolution-k;0.1;--lmax;8")
+        "--evolution-k;0.1;--matter-power;0" "--evolution-k;0.1;--lmax;8"
+        "--evolution-eta;1,2" "--evolution-z;0" "--evolution-k;0.1;--evolution-eta;0"
+        "--evolution-k;0.1;--evolution-z;-0.1" "--evolution-k;0.1;--evolution-eta;1,nan"
+        "--evolution-k;0.1;--evolution-z;2,,1" "--evolution-k;0.1;--evolution-z;1,"
+        "--evolution-k;0.1;--evolution-eta;1;--evolution-z;0"
+        "--evolution-k;0.1;--evolution-eta;1;--evolution-eta;2")
         execute_process(COMMAND "${FLOW}" cmb ${bad} WORKING_DIRECTORY "${ROOT}"
             RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
         if(NOT rc EQUAL 2)
@@ -630,13 +677,11 @@ macro(cli_cmb_power_law_planck_low)
     file(WRITE "${points}" "${last_output}")
     set(score_args cmb --score-spectra "${points}" --planck-data "${PLANCK_DATA}" --a-planck 1.02)
     run("planck-pr3-low-tt-ee" ${score_args} --planck-low)
-    foreach(component IN ITEMS commander simall)
-        string(JSON expected GET "${likelihood}" log_likelihood gr components ${component})
-        string(JSON replay GET "${last_output}" log_likelihood gr components ${component})
-        if(NOT replay EQUAL expected)
-            message(FATAL_ERROR "Replayed ${component} differs from direct score")
-        endif()
-    endforeach()
+    # Keep every decimal digit and check both solutions, including totals.
+    string(STRIP "${last_output}" replay)
+    if(NOT replay STREQUAL likelihood)
+        message(FATAL_ERROR "Planck replay changed the direct result\n${likelihood}\n${replay}")
+    endif()
     foreach(selection IN ITEMS tt ee bb eebb tt-bb tt-eebb)
         run("planck-pr3-low-${selection}" ${score_args} --planck-low ${selection})
         string(JSON components LENGTH "${last_output}" log_likelihood gr components)

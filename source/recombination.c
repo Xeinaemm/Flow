@@ -198,30 +198,52 @@ static int implicit_ion(const recombination_model_t *m,
   real_t lo = 0., hi = 1.;
   real_t old = helium ? base.helium_ion : base.proton;
 
-  /* A trace ion needs absolute resolution well below DBL_EPSILON. */
-  for (int i = 0; i < 2 * REAL_MANT_DIG; ++i) {
-    real_t mid = lo + .5 * (hi - lo);
-    real_t xe, mix, rhs, residual;
-
-    if (helium)
-      stage->helium_ion = mid;
-    else
-      stage->proton = mid;
-    xe = electron_fraction(m, *stage);
-    mix = h * compton_coupling(m, r->compton, xe);
+  /* The previous stage is normally close to the root. Use secant steps
+   * only inside the physical bracket. Reserve a full bisection budget
+   * for the small trace ion when the two residuals nearly cancel. */
+  enum { secant_attempts = 12, bisections = 2 * REAL_MANT_DIG };
+  real_t *fraction = helium ? &stage->helium_ion : &stage->proton;
+  real_t previous = *fraction, previous_residual = 0.;
+  for (int i = 0; i <= secant_attempts + bisections; ++i) {
+    real_t ion = *fraction;
+    real_t xe = electron_fraction(m, *stage);
+    real_t mix = h * compton_coupling(m, r->compton, xe);
     stage->theta = (base.theta + mix) / (1. + h + mix);
-    rhs = helium ? helium_rhs(r, *stage, xe) : hydrogen_rhs(r, *stage, xe);
-    residual = mid - old - h * rhs;
+    real_t rhs =
+	helium ? helium_rhs(r, *stage, xe) : hydrogen_rhs(r, *stage, xe);
+    real_t residual = ion - old - h * rhs;
     if (!real_isfinite(residual))
       return 1;
-    if (mid == lo || mid == hi)
-      break;
+    if (residual == 0.)
+      return 0;
     if (residual > 0.)
-      hi = mid;
+      hi = ion;
     else
-      lo = mid;
+      lo = ion;
+
+    real_t next = lo + .5 * (hi - lo);
+    if (next == lo || next == hi) {
+      /* Recompute theta at the rounded midpoint of adjacent values. */
+      if (next != ion) {
+	*fraction = next;
+	mix = h * compton_coupling(m, r->compton, electron_fraction(m, *stage));
+	stage->theta = (base.theta + mix) / (1. + h + mix);
+      }
+      return 0;
+    }
+    if (i && i <= secant_attempts && previous_residual != residual) {
+      real_t trial =
+	  ion - residual * (ion - previous) / (residual - previous_residual);
+      if (trial == ion)
+	trial = real_nextafter(ion, residual > 0. ? lo : hi);
+      if (trial > lo && trial < hi)
+	next = trial;
+    }
+    previous_residual = residual;
+    previous = ion;
+    *fraction = next;
   }
-  return 0;
+  return 1;
 }
 
 static int implicit_stage(const recombination_model_t *m, real_t t, real_t h,

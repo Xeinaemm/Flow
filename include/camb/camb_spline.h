@@ -4,6 +4,15 @@
 #include <flow_real.h>
 #include <stddef.h>
 
+/** Initialize the elimination factors for a uniform grid of count >= 4
+ * samples. Supply count entries. Reuse this array for every derivative. */
+int camb_uniform_factors(real_t *factors, size_t count);
+
+/** CAMB splder, with derivatives in units of the grid index. The three
+ * arrays must be disjoint, and factors must match this grid's count. */
+int camb_uniform_slopes(const real_t *y, real_t *slopes, const real_t *factors,
+			size_t count);
+
 /** Fit at least two finite samples on an increasing axis. The caller
  * supplies count entries for the second derivatives, including endpoints. */
 int camb_natural_spline(const real_t *x, const real_t *y, size_t count,

@@ -12,13 +12,11 @@
 
 enum { hydrogen, helium, gas_temperature, variables };
 enum { singlet, triplet, line_count };
-enum {
-  redshift,
-  electrons,
-  temperature,
-  electron_spline,
-  temperature_spline,
-  columns
+struct camb_recfast_opacity {
+  real_t redshift[CAMB_RECFAST_SAMPLES];
+  real_t electrons[CAMB_RECFAST_SAMPLES];
+  real_t curvature[CAMB_RECFAST_SAMPLES];
+  real_t maximum_electrons, opacity_today;
 };
 
 typedef struct {
@@ -353,8 +351,8 @@ static int tabulate(const recfast_t *r, real_t *axis, real_t *xe, real_t *tb)
 
 typedef struct {
   const late_model_t *model;
-  const real_t *redshift, *xe, *second;
-  real_t opacity_today, loading_today;
+  const camb_recfast_opacity_t *opacity;
+  real_t loading_today;
 } optical_history_t;
 
 /** Integrate the natural spline of d tau/dz, then invert the final cell.
@@ -395,17 +393,36 @@ static int unit_depth(const real_t *z, const real_t *rate, real_t *second,
   return 1;
 }
 
+static real_t electrons_at(const camb_recfast_opacity_t *profile, real_t z)
+{
+  const size_t n = CAMB_RECFAST_SAMPLES;
+  if (z >= profile->redshift[n - 1])
+    return profile->electrons[n - 1];
+  real_t xe = camb_spline_value(profile->redshift, profile->electrons,
+				profile->curvature, n, z);
+  /* Suppress spline roundoff in the fully ionized plateau. */
+  return real_isfinite(xe) ? real_fmin(xe, profile->maximum_electrons) : NAN;
+}
+
+real_t camb_recfast_opacity_at(const camb_recfast_opacity_t *profile, real_t a)
+{
+  if (!profile || !(a > 0. && a <= 1.))
+    return NAN;
+  return profile->opacity_today * electrons_at(profile, equation_redshift(a)) /
+	 (a * a);
+}
+
+void camb_recfast_opacity_free(camb_recfast_opacity_t *profile)
+{
+  free(profile);
+}
+
 /** CAMB results.f90 ddamping_da. The diffusion scale is evaluated before
  * applying the low-redshift electron excess from reionization. */
 static real_t diffusion_variance_da(const void *context, real_t a)
 {
   const optical_history_t *h = context;
-  real_t z = equation_redshift(a);
-  const size_t n = CAMB_RECFAST_SAMPLES;
-  real_t xe = z >= h->redshift[n - 1]
-		  ? h->xe[n - 1]
-		  : camb_spline_value(h->redshift, h->xe, h->second, n, z);
-  real_t opacity = h->opacity_today * xe / (a * a);
+  real_t opacity = camb_recfast_opacity_at(h->opacity, a);
   return equation_photon_diffusion_rate(h->loading_today * a, opacity) *
 	 late_deta_da(h->model, a);
 }
@@ -415,14 +432,16 @@ static int recombination_epochs(const optical_history_t *h, real_t *rate,
 {
   camb_recfast_epochs_t epochs = {0};
   for (size_t j = 0; j < CAMB_RECFAST_SAMPLES; ++j) {
-    real_t a = equation_scale_factor(h->redshift[j]);
-    rate[j] = h->xe[j] * h->opacity_today * late_deta_da(h->model, a);
+    real_t a = equation_scale_factor(h->opacity->redshift[j]);
+    rate[j] = h->opacity->electrons[j] * h->opacity->opacity_today *
+	      late_deta_da(h->model, a);
   }
-  if (unit_depth(h->redshift, rate, second, &epochs.z_star))
+  if (unit_depth(h->opacity->redshift, rate, second, &epochs.z_star))
     return 1;
   for (size_t j = 0; j < CAMB_RECFAST_SAMPLES; ++j)
-    rate[j] /= h->loading_today * equation_scale_factor(h->redshift[j]);
-  if (unit_depth(h->redshift, rate, second, &epochs.z_drag))
+    rate[j] /=
+	h->loading_today * equation_scale_factor(h->opacity->redshift[j]);
+  if (unit_depth(h->opacity->redshift, rate, second, &epochs.z_drag))
     return 1;
   real_t variance = camb_romberg(
       diffusion_variance_da, h, policy_constants.cmb_history.minimum_initial_a,
@@ -435,11 +454,13 @@ static int recombination_epochs(const optical_history_t *h, real_t *rate,
   return 0;
 }
 
-int camb_recfast_calculate(const late_model_t *model, real_t helium_y,
-			   const camb_recfast_options_t *options,
-			   const real_t *a, size_t count,
-			   const late_point_t *background, thermo_point_t *out,
-			   camb_recfast_epochs_t *epochs)
+int camb_recfast_with_opacity(const late_model_t *model, real_t helium_y,
+			      const camb_recfast_options_t *options,
+			      const real_t *a, size_t count,
+			      const late_point_t *background,
+			      thermo_point_t *out,
+			      camb_recfast_epochs_t *epochs,
+			      camb_recfast_opacity_t **opacity)
 {
   recfast_t r;
   const size_t n = CAMB_RECFAST_SAMPLES;
@@ -448,51 +469,57 @@ int camb_recfast_calculate(const late_model_t *model, real_t helium_y,
 	helium_y <= policy_constants.late_grid.max_helium_y) ||
       late_axis_invalid(a, count) || initialize(&r, model, helium_y, options))
     return 1;
-  real_t *table = calloc(columns * n + 2 * count, sizeof *table);
-  if (!table)
-    return 1;
-  real_t *axis = table + redshift * n;
-  real_t *x = table + electrons * n, *t = table + temperature * n;
-  real_t *xx = table + electron_spline * n,
-	 *tt = table + temperature_spline * n;
-  real_t *xe = table + columns * n, *tb = xe + count;
+  camb_recfast_opacity_t *profile = malloc(sizeof *profile);
+  real_t *work = malloc(2 * (n + count) * sizeof *work);
   int rc = 1;
-  if (tabulate(&r, axis, x, t) || camb_natural_spline(axis, x, n, xx) ||
+  if (!profile || !work)
+    goto done;
+  real_t *axis = profile->redshift, *x = profile->electrons;
+  real_t *t = work, *tt = t + n, *xe = tt + n, *tb = xe + count;
+  profile->maximum_electrons =
+      1. + accepted_constants.atomic.helium_nuclear_charge * r.helium_ratio;
+  profile->opacity_today = equation_thomson_opacity_today(r.hydrogen_today);
+  if (tabulate(&r, axis, x, t) ||
+      camb_natural_spline(axis, x, n, profile->curvature) ||
       camb_natural_spline(axis, t, n, tt))
     goto done;
   for (size_t i = 0; i < count; ++i) {
     real_t z = equation_redshift(a[i]);
-    if (z >= axis[n - 1]) {
-      xe[i] = x[n - 1];
-      tb[i] = model->c.temperature / a[i];
-    } else {
-      xe[i] = camb_spline_value(axis, x, xx, n, z);
-      tb[i] = camb_spline_value(axis, t, tt, n, z);
-    }
+    xe[i] = electrons_at(profile, z);
+    tb[i] = z >= axis[n - 1] ? model->c.temperature / a[i]
+			     : camb_spline_value(axis, t, tt, n, z);
     if (!real_isfinite(xe[i]))
       goto done;
-    /* Natural spline roundoff in the fully ionized plateau. */
-    xe[i] = real_fmin(1. + accepted_constants.atomic.helium_nuclear_charge *
-			       r.helium_ratio,
-		      xe[i]);
   }
   rc = camb_late_thermodynamics_model(model, helium_y, a, xe, tb, count,
 				      background, out);
   if (!rc && epochs) {
     const optical_history_t h = {
 	.model = model,
-	.redshift = axis,
-	.xe = x,
-	.second = xx,
-	.opacity_today = equation_thomson_opacity_today(r.hydrogen_today),
+	.opacity = profile,
 	.loading_today = equation_baryon_loading(model->c.omega_b,
 						 model->s.omega_gamma, 1.)};
     /* Interpolated temperatures are in out. Reuse the two scratch columns. */
     rc = recombination_epochs(&h, t, tt, epochs);
   }
+  if (!rc && opacity) {
+    *opacity = profile;
+    profile = NULL;
+  }
 done:
-  free(table);
+  free(work);
+  free(profile);
   return rc;
+}
+
+int camb_recfast_calculate(const late_model_t *model, real_t helium_y,
+			   const camb_recfast_options_t *options,
+			   const real_t *a, size_t count,
+			   const late_point_t *background, thermo_point_t *out,
+			   camb_recfast_epochs_t *epochs)
+{
+  return camb_recfast_with_opacity(model, helium_y, options, a, count,
+				   background, out, epochs, NULL);
 }
 
 int camb_recfast_history(const late_model_t *model, real_t helium_y,

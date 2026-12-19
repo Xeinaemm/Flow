@@ -32,83 +32,6 @@ real_t cmb_history_age_at(const cmb_history_t *history, real_t a)
       REAL_C(1.) / (axis[hi].a * axis[hi].conformal_hubble));
 }
 
-/* CAMB 1.6.6 GetTauStart and Thermo_Init. Set the logarithmic grid from
- * the highest physical k, then find the visibility events on that grid.
- * Sampling the opacity spline here keeps the output history independent
- * of the spacing used for the hierarchy switches. */
-int cmb_history_set_mode_range(cmb_history_t *history, real_t k_max,
-			       real_t accuracy)
-{
-  if (!history || history->count < 2 || !history->background ||
-      !history->thermo || !history->opacity_curvature ||
-      history->neutrino_count > CAMB_MAX_NU_STATES ||
-      !(accuracy >= CAMB_MIN_BOOST && accuracy <= CAMB_MAX_BOOST) ||
-      !real_isfinite(k_max) || !(k_max > 0.))
-    return 1;
-  real_t start = real_fmin(policy_constants.cmb_history.initial_eta_limit,
-			   policy_constants.cmb_history.initial_k_eta / k_max);
-  real_t radiation =
-      history->summary.omega_gamma * (1. + history->massive_per_photon) +
-      history->summary.omega_nu_massless;
-  real_t a_dot = equation_hubble100_over_c() * real_sqrt(radiation);
-  for (unsigned i = 0; i < history->neutrino_count; ++i)
-    start =
-	real_fmin(start, policy_constants.cmb_history.initial_mass_temperature /
-			     (a_dot * history->neutrinos[i].mass_ratio));
-  real_t reference = policy_constants.cmb_history.thermal_reference_today;
-  real_t nominal = policy_constants.cmb_history.thermal_reference_start;
-  real_t first = policy_constants.cmb_history.thermal_start_margin * start;
-  real_t today = history->background[history->count - 1].eta;
-  if (!(first > 0. && today > first && history->background[0].eta > 0.))
-    return 1;
-  real_t nodes = real_round(
-      policy_constants.cmb_history.thermal_reference_count *
-      real_log(reference / start) / real_log(reference / nominal) * accuracy);
-  if (!(real_isfinite(nodes) && nodes > 1.))
-    return 1;
-  camb_thermal_times_t times = {
-      .first = first, .log_step = real_log(today / first) / (nodes - 1.)};
-  real_t peak = 0., integral = 0.;
-  size_t cell = 0;
-  for (size_t j = 0; j < (size_t)nodes; ++j) {
-    real_t eta = first * real_exp(j * times.log_step);
-    if (eta < history->background[0].eta)
-      continue;
-    while (cell + 1 < history->count && history->background[cell + 1].eta < eta)
-      ++cell;
-    if (cell + 1 == history->count ||
-	history->background[cell].a >
-	    policy_constants.cmb_history.reionization_start_a)
-      break;
-    real_t width =
-	history->background[cell + 1].eta - history->background[cell].eta;
-    real_t offset = eta - history->background[cell].eta;
-    real_t fraction = offset / width;
-    real_t opacity = cmb_opacity_at(history, cell, fraction, NULL);
-    real_t tau = cmb_depth_at(history, cell, fraction, opacity);
-    /* Remove attenuation after recombination in the cumulative visibility. */
-    real_t visibility =
-	opacity * real_exp(history->reionization_start_tau - tau);
-    integral += visibility * eta * times.log_step;
-    if (!times.start &&
-	integral >
-	    policy_constants.camb_sampling.start_visibility_fraction / accuracy)
-      times.start = policy_constants.camb_sampling.start_margin * eta;
-    if (visibility > peak) {
-      peak = visibility;
-      times.peak = eta;
-    }
-    if (integral > policy_constants.camb_hierarchy.end_visibility_fraction) {
-      times.end = eta;
-      break;
-    }
-  }
-  if (!(times.peak > 0. && times.end > times.peak))
-    return 1;
-  history->times = times;
-  return 0;
-}
-
 static real_t visibility_slope(const cmb_history_t *history, size_t i,
 			       real_t fraction)
 {
@@ -569,9 +492,9 @@ static int build_history(const cmb_cosmology_t *cosmology, real_t omk,
   if (neutrino_history(&model, a, &history) ||
       late_model_background(&model, omk, a, total, &history.summary,
 			    history.background) ||
-      camb_recfast_calculate(&model, cosmology->helium_y, cosmology->recfast, a,
-			     total, history.background, history.thermo,
-			     &epochs) ||
+      camb_recfast_with_opacity(&model, cosmology->helium_y, cosmology->recfast,
+				a, total, history.background, history.thermo,
+				&epochs, &history.recfast_opacity) ||
       recombination_scales(&history, &model, omk, &epochs))
     goto out_free;
   if (baryon_pressure(cosmology, &history))
@@ -716,6 +639,8 @@ void cmb_history_release(cmb_history_t *history)
 {
   for (unsigned i = 0; i < history->neutrino_count; ++i)
     free(history->neutrinos[i].thermal);
+  free(history->ionization);
+  camb_recfast_opacity_free(history->recfast_opacity);
   free(history->opacity_ddot_curvature);
   free(history->opacity_ddot);
   free(history->sound_curvature);

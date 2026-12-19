@@ -87,6 +87,8 @@ For example, save this small synthetic table as `obj/primordial.txt`.
 ```powershell
 .\bin\flow.exe cmb --history-only --tau 0.054 --bao-z 0.57
 .\bin\flow.exe cmb --evolution-k 0.1 --points > obj/evolution.jsonl
+.\bin\flow.exe cmb --evolution-k 0.12 --evolution-eta "281.01023303634,300,350"
+.\bin\flow.exe cmb --evolution-k 0.12 --evolution-z "0,1090,2"
 .\bin\flow.exe cmb --matter-power 0 --transfers --sigma8 --workers 8 `
   --k-min 0.000007 --k-max 3 --k-nodes 271 --halofit-model mead2020
 ```
@@ -94,7 +96,7 @@ For example, save this small synthetic table as `obj/primordial.txt`.
 - `late-background`, `saha-equilibrium` and `recombination` expose the individual solvers.
 - `--omk`, `--w0` and `--wa` select curved CPL backgrounds. `--scalar-initial` selects an adiabatic or isocurvature mode. `--initial-vector A,C,B,D,V` combines the five initial amplitudes coherently.
 - `--tensors` adds unlensed tensor spectra. The analytic input accepts an independent amplitude and tilt or `--primordial-r` with CAMB's consistency relation. `--vectors --sum-mnu 0` selects compensated vector modes in flat ΛCDM.
-- `--evolution-k K --points` follows one scalar mode at physical K in Mpc⁻¹. Each row includes the raw transfer variables and line-of-sight sources. Use `--transfers` with `--matter-power` for the normalized transfer convention.
+- `--evolution-k K --points` follows one scalar mode at physical K in Mpc⁻¹. Each row includes the raw transfer variables and line-of-sight sources. Use `--evolution-eta` for selected conformal times in Mpc or `--evolution-z` for redshifts. An explicit list enables point output. Flow integrates to the requested epochs and returns them in input order, including duplicates. The summary still contains the present-day transfers. Use `--transfers` with `--matter-power` for the normalized transfer convention.
 - `--matter-power Z` returns linear total and cold-plus-baryon power in Mpc³ and the signed matter–velocity cross power. `--transfers` adds the CAMB columns. The first is k/h in h Mpc⁻¹ and the remaining transfers are normalized by physical k². `--sigma-r R` uses R in Mpc/h. Check the finite-band and nested-grid summaries before interpreting σ₈ or fσ₈.
 - `--halofit-model` selects `smith`, `bird`, `peacock`, `takahashi`, `casarini`, `halomodel`, `mead2015`, `mead2016`, `mead2020` or `mead2020-feedback`. `--halofit` selects Takahashi. `--nonlinear-k-max` controls extra modes used to resolve nonlinear power. `--second-order` provides the finite-band perturbative correction for weakly nonlinear matter.
 - `--nonlinear-ratio FILE` accepts an external amplitude grid. Start with `nz nk`, then list increasing wavenumbers in h/Mpc. Each subsequent row contains increasing redshift followed by the square roots of nonlinear-to-linear power ratios at all k. Queries outside the axes use the nearest edge.
@@ -137,7 +139,7 @@ Use `--planck-data` or the `PLANCK_ROOT` environment variable to point to the di
   --workers 8 --halofit-model mead2020 --points > obj/scored.jsonl
 ```
 
-`--score-spectra` reads paired raw spectra from `--points`, so likelihood choices and nuisance parameters can be changed without repeating the evolution. The default `--planck-pr3` combination uses Commander TT, SimAll EE, Plik TTTEEE and the full reconstruction likelihood.
+`--score-spectra` reads paired raw spectra from `--points`, so likelihood choices and nuisance parameters can be changed without repeating the evolution. For exact replay, the CLI evaluates the same 32-digit spectra it reports, even with `--points` omitted. The C function `cmb_planck_evaluate` uses the caller’s binary128 inputs directly. The default `--planck-pr3` combination uses Commander TT, SimAll EE, Plik TTTEEE and the full reconstruction likelihood.
 
 | Selector | Choices | Required coverage |
 | --- | --- | --- |

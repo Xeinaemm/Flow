@@ -9,18 +9,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum second_order_channel {
-  density,
-  velocity,
-  density_velocity,
-  channel_count
-};
-
 typedef struct {
   size_t count;
   const real_t *axis, *power, *second;
   real_t k, pk, minimum, maximum, epsilon, normalization;
-  enum second_order_channel channel;
+  camb_loop_channel_t channel;
 } loop_integral_t;
 
 typedef struct {
@@ -54,19 +47,17 @@ static real_t angular_term(const void *context, real_t x)
     return 0.;
   real_t d = (3. * r + x * (7. - 10. * r * x)) / length_squared;
   real_t v = (x * (7. - 6. * r * x) - r) / length_squared;
-  real_t kernel = loop->channel == density    ? d * d
-		  : loop->channel == velocity ? v * v
-					      : d * v;
+  real_t kernel = loop->channel == CAMB_LOOP_DENSITY	? d * d
+		  : loop->channel == CAMB_LOOP_VELOCITY ? v * v
+							: d * v;
   return kernel * linear_power(loop, kh);
 }
 
 /** Combine P13 with the angular P22 integral for one radial node. */
-static real_t radial_term(const void *context, real_t r)
+static real_t loop_term(const loop_integral_t *loop, real_t r, real_t weight)
 {
-  const loop_integral_t *loop = context;
   const camb_second_order_loop_coefficients_t *c =
-      &accepted_constants.camb_second_order_fits
-	   .loop_coefficients[loop->channel];
+      &accepted_constants.camb_second_order[loop->channel];
   real_t r2 = r * r;
   real_t kernel = c->inverse_square / r2 + c->constant +
 		  r2 * (c->quadratic + c->quartic * r2);
@@ -77,10 +68,10 @@ static real_t radial_term(const void *context, real_t r)
     kernel += REAL_C(3.) / (r2 * r) * d * d * d *
 	      (c->log_quadratic * r2 + c->log_constant) * logarithm;
   }
-  real_t upper = 1., weight = 1.;
-  if (r < loop->epsilon)
-    weight = 2.;
-  else if (real_fabs(r - 1.) <= loop->epsilon)
+  /* Keep CAMB's angular interval. The sampled power mask in angular_term
+   * determines the finite-band behaviour at the last input wavenumber. */
+  real_t upper = 1.;
+  if (real_fabs(r - 1.) <= loop->epsilon)
     upper =
 	1. + ((r - 1.) * (r - 1.) - loop->epsilon * loop->epsilon) / (2. * r);
   angular_integral_t angular = {loop, r};
@@ -94,10 +85,17 @@ static real_t radial_term(const void *context, real_t r)
   return (p13 + p22) * loop->normalization * linear_power(loop, r * loop->k);
 }
 
+static real_t radial_term(const void *context, real_t r)
+{
+  return loop_term(context, r, 1.);
+}
+
+/* Below epsilon the equal contribution with the two modes exchanged is
+ * folded into this region. Use the same weight at its upper endpoint. */
 static real_t log_radial_term(const void *context, real_t log_r)
 {
   real_t r = real_exp(log_r);
-  return r * radial_term(context, r);
+  return r * loop_term(context, r, 2.);
 }
 
 static real_t small_momentum_term(const void *context, real_t log_r)
@@ -112,8 +110,7 @@ static real_t small_momentum_term(const void *context, real_t log_r)
 static real_t channel_ratio(const loop_integral_t *loop, size_t index)
 {
   const camb_second_order_loop_coefficients_t *c =
-      &accepted_constants.camb_second_order_fits
-	   .loop_coefficients[loop->channel];
+      &accepted_constants.camb_second_order[loop->channel];
   const real_t series_limit =
       policy_constants.camb_numerical.second_order_series_limit;
   real_t min_r = loop->minimum / loop->k, max_r = loop->maximum / loop->k;
@@ -195,20 +192,21 @@ int camb_second_order_ratios(const real_t *kh, const real_t *linear,
 	.epsilon =
 	    real_fmax(kh[0] / kh[i],
 		      policy_constants.camb_numerical.second_order_min_epsilon),
-	.normalization = (kh[i] / (2. * pi)) * (kh[i] / (2. * pi)) * kh[i],
+	.normalization = (kh[i] / two_pi) * (kh[i] / two_pi) * kh[i],
     };
     if (!(loop.epsilon <
 	  policy_constants.camb_numerical.second_order_max_epsilon))
       goto out_free;
-    real_t ratio[channel_count];
-    for (int j = 0; j < channel_count; ++j) {
-      loop.channel = (enum second_order_channel)j;
+    real_t ratio[CAMB_LOOP_CHANNELS];
+    for (int j = 0; j < CAMB_LOOP_CHANNELS; ++j) {
+      loop.channel = (camb_loop_channel_t)j;
       ratio[j] = channel_ratio(&loop, i);
       if (!real_isfinite(ratio[j]))
 	goto out_free;
     }
-    out[i] = (camb_second_order_ratio_t){ratio[density], ratio[velocity],
-					 ratio[density_velocity]};
+    out[i] = (camb_second_order_ratio_t){ratio[CAMB_LOOP_DENSITY],
+					 ratio[CAMB_LOOP_VELOCITY],
+					 ratio[CAMB_LOOP_CROSS]};
   }
   rc = 0;
 out_free:

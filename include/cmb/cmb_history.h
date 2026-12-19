@@ -42,6 +42,8 @@ typedef struct {
   real_t *
       opacity_ddot_curvature; /* Cubic interpolation of the time-source second derivative. */
   camb_thermal_times_t times;
+  camb_recfast_opacity_t *recfast_opacity; /* Original electron spline. */
+  struct cmb_ionization_grid *ionization; /* Read-only after mode setup. */
   real_t
       reionization_start_tau; /* Optical depth at the start of the ionization window. */
   real_t reionization_start_eta, reionization_end_eta;
@@ -117,6 +119,16 @@ static inline real_t cmb_depth_at(const cmb_history_t *history, size_t i,
 	 equation_spline_integral(offset, history->thermo[i].opacity_mpc_inv,
 				  opacity, second ? second[i] : 0., curvature);
 }
+
+/** Opacity in Mpc^-1, its first and second time derivatives and exp(-tau). */
+typedef struct {
+  real_t opacity, derivative, second, transmission;
+} cmb_ionization_t;
+
+/** Sample the log-time grid built by cmb_history_set_mode_range. Return
+ * nonzero for times outside that grid, leaving the output unchanged. */
+int cmb_ionization_at(const cmb_history_t *history, real_t eta,
+		      cmb_ionization_t *out);
 
 /** Conformal age at a scale factor, clamped to the available history. */
 real_t cmb_history_age_at(const cmb_history_t *history, real_t a);

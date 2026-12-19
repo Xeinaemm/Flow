@@ -107,7 +107,7 @@ function(add_parallel_test name)
 endfunction()
 
 add_parallel_test(sha256)
-add_parallel_test(precision arithmetic physical_constants decimal_io primordial_table spectrum)
+add_parallel_test(precision arithmetic physical_constants decimal_io replay_precision primordial_table spectrum)
 target_compile_definitions(test_precision PRIVATE
     FLOW_PRECISION_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/precision_primordial.dat")
 add_parallel_test(kernel massless_bounce dense_oscillator vacuum invalid_inputs)

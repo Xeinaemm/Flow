@@ -6,6 +6,7 @@
 #include <flow_real_io.h>
 #include <camb/camb_source_window.h>
 #include <camb/camb_scalar.h>
+#include <camb/camb_time_evolution.h>
 #include <camb/camb_external_nonlinear.h>
 #include <sha256.h>
 #include <cmb/cmb.h>
@@ -627,6 +628,7 @@ static int cmb_help(void)
        " [--k-min K --k-max K] [--k-nodes N] [--lens-lmax L]\n"
        " flow cmb --score-spectra POINTS.jsonl [Planck selections above]\n"
        " flow cmb --evolution-k K [--scalar-initial MODE] [--points]\n"
+       " [--evolution-eta Mpc[,Mpc...] | --evolution-z Z[,Z...]]\n"
        " flow cmb --history-only [--temperature Tcmb] [--omk OK --w0 W --wa "
        "WA] [--reionization-exp] [--reionization-width DZ] "
        "[--no-second-helium-reionization] "
@@ -709,6 +711,8 @@ typedef struct {
   const char *planck, *nuisance_file, *score_file, *primordial_file;
   real_t k_min, k_max, nonlinear_k_max, w0, wa, omk;
   real_t evolution_k, max_k_eta;
+  const char *evolution_epochs;
+  camb_time_axis_t evolution_axis;
   int camb_grid, accurate_bb;
   unsigned k_nodes;
   int history_only, c_scalar, lens_lmax, tensors;
@@ -748,17 +752,17 @@ typedef struct {
   cmb_options_t solver;
 } CmbCommand;
 
-/** Parse CAMB's five coherent basis amplitudes in their canonical order. */
-static int parse_scalar_vector(const char *text,
-			       real_t weights[CAMB_SCALAR_INITIAL_COUNT])
+/** Parse exactly count comma-separated, finite values at working precision. */
+static int parse_real_list(const char *text, real_t *out, size_t count)
 {
-  for (size_t i = 0; i < CAMB_SCALAR_INITIAL_COUNT; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     char *end;
+    errno = 0;
     real_t value = real_parse(text, &end);
-    char delimiter = i + 1 == CAMB_SCALAR_INITIAL_COUNT ? '\0' : ',';
-    if (end == text || *end != delimiter || !real_isfinite(value))
+    char delimiter = i + 1 == count ? '\0' : ',';
+    if (end == text || *end != delimiter || errno || !real_isfinite(value))
       return 1;
-    weights[i] = value;
+    out[i] = value;
     text = end + 1;
   }
   return 0;
@@ -1095,6 +1099,15 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
     if (i + 1 == argc)
       return 2;
     parameter = argv[++i];
+    if (!strcmp(arg, "--evolution-eta") || !strcmp(arg, "--evolution-z")) {
+      if (command->evolution_epochs)
+	return 2;
+      command->evolution_epochs = parameter;
+      command->evolution_axis = !strcmp(arg, "--evolution-z")
+				    ? CAMB_TIME_REDSHIFT
+				    : CAMB_TIME_CONFORMAL_MPC;
+      continue;
+    }
     if (!strcmp(arg, "--evolution-k")) {
       if (command->evolution_k ||
 	  input_real(parameter, &command->evolution_k) ||
@@ -1117,7 +1130,8 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
       if (command->solver.scalar_initial)
 	return 2;
       if (!strcmp(arg, "--initial-vector")) {
-	if (parse_scalar_vector(parameter, command->initial_weights))
+	if (parse_real_list(parameter, command->initial_weights,
+			    CAMB_SCALAR_INITIAL_COUNT))
 	  return 2;
 	command->initial.weights = command->initial_weights;
       } else if (parse_scalar_mode(parameter, &command->initial.mode)) {
@@ -1334,6 +1348,11 @@ static int parse_cmb(int argc, char **argv, CmbCommand *command)
   if (command->camb_grid && !can_sample_camb) {
     fprintf(stderr, "--camb-grid selects flat scalar CMB spectra and sets its "
 		    "own k grid\n");
+    return 2;
+  }
+  if (command->evolution_epochs && !command->evolution_k) {
+    fprintf(stderr,
+	    "--evolution-eta and --evolution-z require --evolution-k\n");
     return 2;
   }
   if (command->evolution_k &&
@@ -1825,6 +1844,44 @@ out:
   return grid;
 }
 
+static int print_evolution(const CmbCommand *command)
+{
+  cmb_options_t solver = command->solver;
+  const char *text = command->evolution_epochs;
+  camb_evolution_grid_t grid = {.axis = command->evolution_axis};
+  real_t *values = NULL;
+  int rc = 2;
+  if (text) {
+    grid.count = 1;
+    for (const char *p = text; *p; ++p)
+      if (*p == ',')
+	++grid.count;
+    if (grid.count > SIZE_MAX / sizeof *values)
+      return 2;
+    values = malloc(grid.count * sizeof *values);
+    if (!values)
+      return 1;
+    if (parse_real_list(text, values, grid.count))
+      goto done;
+    for (size_t i = 0; i < grid.count; ++i)
+      if (values[i] < 0. ||
+	  (grid.axis == CAMB_TIME_CONFORMAL_MPC && values[i] == 0.))
+	goto done;
+    grid.values = values;
+    solver.evolution_grid = &grid;
+  }
+
+  rc = cmb_print_time_evolution(&solver, command->omk, command->w0, command->wa,
+				command->evolution_k, command->full_radiation,
+				command->integrate_massive);
+done:
+  if (rc == 2)
+    fprintf(stderr, "Expected positive conformal times or nonnegative "
+		    "redshifts, separated by commas\n");
+  free(values);
+  return rc;
+}
+
 static int cmb_cli(int argc, char **argv)
 {
   CmbCommand command = {
@@ -1925,10 +1982,7 @@ static int cmb_cli(int argc, char **argv)
       command.solver.cosmology.temperature =
 	  accepted_constants.cmb_temperature_kelvin;
     if (command.evolution_k)
-      return cmb_print_time_evolution(&command.solver, command.omk, command.w0,
-				      command.wa, command.evolution_k,
-				      command.full_radiation,
-				      command.integrate_massive);
+      return print_evolution(&command);
     return cmb_print_history(&command.solver, command.omk, command.w0,
 			     command.wa, command.bao_redshift);
   }

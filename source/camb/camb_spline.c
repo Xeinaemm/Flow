@@ -5,6 +5,37 @@
 #include <flow_real.h>
 #include <stdlib.h>
 
+/* CAMB subroutines.f90, splini and splder. The same tridiagonal matrix
+ * applies to every equally spaced abscissa, including log conformal time. */
+enum { boundary_samples = 4 };
+
+int camb_uniform_factors(real_t *g, size_t count)
+{
+  if (!g || count < boundary_samples)
+    return 1;
+  g[0] = 0.;
+  for (size_t i = 1; i < count; ++i)
+    g[i] = REAL_C(1.) / (4. - g[i - 1]);
+  return 0;
+}
+
+int camb_uniform_slopes(const real_t *y, real_t *slope, const real_t *g,
+			size_t count)
+{
+  if (!y || !slope || !g || count < boundary_samples)
+    return 1;
+  const size_t last = count - 1;
+
+  slope[0] = (-10. * y[0] + 15. * y[1] - 6. * y[2] + y[3]) / 6.;
+  slope[last] =
+      (10. * y[last] - 15. * y[last - 1] + 6. * y[last - 2] - y[last - 3]) / 6.;
+  for (size_t i = 1; i < last; ++i)
+    slope[i] = g[i] * (3. * (y[i + 1] - y[i - 1]) - slope[i - 1]);
+  for (size_t i = last; i > 0; --i)
+    slope[i - 1] -= g[i - 1] * slope[i];
+  return 0;
+}
+
 int camb_natural_spline(const real_t *x, const real_t *y, size_t count,
 			real_t *second)
 {

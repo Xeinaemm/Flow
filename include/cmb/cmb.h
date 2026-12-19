@@ -58,6 +58,7 @@ void cmb_primordial_release(cmb_primordial_t *table);
 
 struct camb_external_nonlinear_t;
 struct camb_scalar_initial_condition_t;
+struct camb_evolution_grid;
 
 typedef struct {
   real_t k_min, k_max, w0, wa, omk;
@@ -118,6 +119,7 @@ typedef struct {
   const real_t *reionization_fraction;
   int omit_helium_second;
   const camb_helium_reionization_t *helium_reionization;
+  const struct camb_evolution_grid *evolution_grid;
 } cmb_options_t;
 
 typedef struct {
@@ -137,7 +139,8 @@ int cmb_planck_evaluate(const cmb_options_t *options, const cmb_point_t *lqc,
 int cmb_print_planck_file(const cmb_options_t *options, const char *path);
 
 /** Print the present-day raw transfers of a scalar k mode (Mpc^-1).
- * With print_points, include the standard time grid and line-of-sight sources. */
+ * An evolution_grid selects individual epochs in the requested order.
+ * Otherwise print_points enables the standard grid and its sources. */
 int cmb_print_time_evolution(const cmb_options_t *options, real_t omk,
 			     real_t w0, real_t wa, real_t k, int full_radiation,
 			     int integrate_massive);

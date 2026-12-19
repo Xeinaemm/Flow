@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <flow_real_io.h>
 #include <constants.h>
 #include <equations.h>
@@ -6,9 +9,6 @@
 #include <camb/camb_angular_transfer.h>
 #include <camb/camb_matter.h>
 #include <camb/camb_time_evolution.h>
-#ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
-#endif
 #include <camb/camb_source_window.h>
 #include <camb/camb_initial_power.h>
 #include <camb/camb_scalar_evolution.h>
@@ -1355,17 +1355,16 @@ static void print_matter_transfers(real_t k, real_t h, real_t weight,
 }
 
 static void print_time_sample(const camb_time_sample_t *sample, real_t k,
-			      real_t h, real_t eta)
+			      real_t h, const real_t *requested_z)
 {
   printf("{\"event\":\"cmb_evolution_point\",\"k_mpc_inv\":%s,\"eta_mpc\":%s,"
 	 "\"a\":%s,\"eta_k\":%s,\"conformal_hubble_mpc_inv\":%s,"
 	 "\"growth\":",
-	 REAL_TEXT(k), REAL_TEXT(eta), REAL_TEXT(sample->a),
+	 REAL_TEXT(k), REAL_TEXT(sample->eta_mpc), REAL_TEXT(sample->a),
 	 REAL_TEXT(sample->eta_k), REAL_TEXT(sample->conformal_hubble));
-  if (real_isfinite(sample->growth))
-    printf("%s", REAL_TEXT(sample->growth));
-  else
-    printf("null");
+  printf("%s", REAL_TEXT(sample->growth));
+  if (requested_z)
+    printf(",\"requested_z\":%s", REAL_TEXT(*requested_z));
   printf(
       ",\"v_g\":%s,\"pi_g\":%s,\"E_2\":%s,\"v_r\":%s,"
       "\"dopacity\":%s,\"ddopacity\":%s,\"dvisibility\":%s,"
@@ -1401,28 +1400,51 @@ int cmb_print_time_evolution(const cmb_options_t *options, real_t omk,
   history.integrate_massive = integrate_massive;
   if (cmb_history_set_mode_range(&history, k, options->cosmology.accuracy))
     goto out_free;
-  samples = malloc(history.count * sizeof *samples);
-  if (!samples || camb_scalar_time_evolution(
-		      &options->cosmology, &history, k, options->scalar_initial,
-		      REAL_C(1.) / options->cosmology.accuracy, samples))
+  const camb_evolution_grid_t *grid = options->evolution_grid;
+  size_t count = grid ? grid->count : history.count;
+  if (!count || count > SIZE_MAX / sizeof *samples)
     goto out_free;
+  samples = malloc(count * sizeof *samples);
+  if (!samples)
+    goto out_free;
+  camb_time_sample_t present;
+  real_t step = REAL_C(1.) / options->cosmology.accuracy;
+  if (grid) {
+    if (camb_scalar_evolution_samples(&options->cosmology, &history, k,
+				      options->scalar_initial, step, grid,
+				      samples, &present)) {
+      fprintf(stderr,
+	      "Cannot sample the scalar mode at the requested epochs\n");
+      goto out_free;
+    }
+  } else {
+    if (camb_scalar_time_evolution(&options->cosmology, &history, k,
+				   options->scalar_initial, step, samples))
+      goto out_free;
+    present = samples[count - 1];
+  }
 
   real_t h = equation_reduced_hubble(options->cosmology.hubble);
-  size_t first = policy_constants.cmb_history.early_prefix_count;
+  size_t first = grid ? 0 : policy_constants.cmb_history.early_prefix_count;
   printf("{\"event\":\"cmb_evolution\",\"k_mpc_inv\":%s,\"count\":%zu,"
 	 "\"eta_max_visibility_mpc\":%s,\"transfer_normalization\":\"raw\","
 	 "\"full_radiation\":%d,\"integrate_massive\":%d",
-	 REAL_TEXT(k), history.count - first,
+	 REAL_TEXT(k), count - first,
 	 REAL_TEXT(cmb_recombination_peak(&history)), full_radiation,
 	 integrate_massive);
-  const camb_matter_transfer_t *today = &samples[history.count - 1].transfer;
+  if (grid)
+    printf(",\"sampling\":\"%s\"",
+	   grid->axis == CAMB_TIME_REDSHIFT ? "redshift" : "conformal_time");
+  const camb_matter_transfer_t *today = &present.transfer;
   print_matter_transfers(k, h, 0., today, today, 1.);
   puts("}");
-  if (options->print_points)
-    for (size_t i = first; i < history.count; ++i) {
+  if (grid || options->print_points)
+    for (size_t i = first; i < count; ++i) {
       if (options->cancelled && options->cancelled())
 	goto out_free;
-      print_time_sample(samples + i, k, h, history.background[i].eta);
+      const real_t *z =
+	  grid && grid->axis == CAMB_TIME_REDSHIFT ? grid->values + i : NULL;
+      print_time_sample(samples + i, k, h, z);
     }
   rc = fflush(stdout) || ferror(stdout);
 
@@ -2028,6 +2050,21 @@ out:
   return rc;
 }
 
+/* Use the public spectra as the likelihood inputs, including when the user
+ * omits --points. Otherwise binary128 guard digits can change the final
+ * decimal of a component when --score-spectra reads the same calculation. */
+static int round_for_replay(cmb_point_t *rows, int lmax)
+{
+  for (int ell = 2; ell <= lmax; ++ell) {
+    cmb_point_t *p = &rows[ell];
+    if (real_round_for_output(&p->tt) || real_round_for_output(&p->ee) ||
+	real_round_for_output(&p->bb) || real_round_for_output(&p->te) ||
+	real_round_for_output(&p->phi_phi))
+      return 1;
+  }
+  return 0;
+}
+
 int cmb_print_c_scalar(const cmb_options_t *options,
 		       const cmb_primordial_t *primordial)
 {
@@ -2057,7 +2094,9 @@ int cmb_print_c_scalar(const cmb_options_t *options,
     fprintf(stderr, "C scalar CMB projection failed for the supplied band\n");
     goto out_free;
   }
-  if ((score && evaluate_planck(options, rows, gr, &scores)) ||
+  if ((score && (round_for_replay(rows, output_lmax) ||
+		 round_for_replay(gr, output_lmax) ||
+		 evaluate_planck(options, rows, gr, &scores))) ||
       (options->cancelled && options->cancelled()))
     goto out_free;
   printf(

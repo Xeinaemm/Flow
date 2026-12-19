@@ -82,8 +82,6 @@
 #define CAMB_NEUTRINO_OPT_MAX_POINTS 5 /* Max optimized neutrino points. */
 #define CAMB_NEUTRINO_OPT_THRESHOLD 5 /* Max count using exact weights. */
 #define CAMB_PHOTON_MULTIPOLE_COUNT 17 /* Scalar Boltzmann photon ell max. */
-#define CAMB_SECOND_ORDER_COEFF_ROWS 3 /* Scalar/vector/tensor kernel rows. */
-#define CAMB_SECOND_ORDER_COEFF_COLS 10 /* Polynomial coeffs per row. */
 #define CAMB_ROMBERG_MAX 25 /* Maximum Romberg refinements. */
 #define CAMB_ROMBERG_ORDER 5 /* Maximum Neville extrapolation order. */
 #define CAMB_ROMBERG_COLS 6 /* Neville extrapolation scratch len. */
@@ -180,6 +178,13 @@ extern const camb_exp_reionization_t camb_exp_reionization_defaults;
 typedef struct {
   real_t redshift, width, start_redshift;
 } camb_helium_reionization_t;
+
+typedef enum {
+  CAMB_LOOP_DENSITY,
+  CAMB_LOOP_VELOCITY,
+  CAMB_LOOP_CROSS,
+  CAMB_LOOP_CHANNELS
+} camb_loop_channel_t;
 
 typedef struct {
   real_t constant, quadratic, quartic, log_quadratic, log_constant;
@@ -323,7 +328,7 @@ typedef struct {
     real_t monatomic_adiabatic_temperature_index; /* Gamma minus one for adiabatic compression. */
     real_t stefan_boltzmann_prefactor; /* Radiation prefactor pi^2 / 15. */
     real_t thermal_density_prefactor; /* Relativistic rho prefactor pi^2/30. */
-    real_t neutrino_entropy_integral_i3; /* 7 pi^4 / 120 integral. */
+
     real_t friedmann_eight_pi_g_factor; /* 8 in 3 H^2 / (8 pi G). */
     real_t lyman_alpha_energy_fraction; /* 3/4 ground-to-2p energy fraction. */
     real_t hydrogen_two_to_ground_factor; /* 1/4 = (1 - 3/4) photoionization. */
@@ -453,10 +458,8 @@ typedef struct {
     real_t nr_energy_coeff, nr_kinetic_coeff, nr_higher_coeff, nr_pressure_higher_coeff;
   } camb_neutrino_fits;
 
-  /* Published CAMB second-order kernel polynomial/constant table. */
-  struct {
-    camb_second_order_loop_coefficients_t loop_coefficients[CAMB_SECOND_ORDER_COEFF_ROWS];
-  } camb_second_order_fits;
+  /* P13 kernels and the small-momentum P13 + P22 series. */
+  camb_second_order_loop_coefficients_t camb_second_order[CAMB_LOOP_CHANNELS];
 } accepted_constants_t;
 extern const accepted_constants_t accepted_constants;
 
@@ -824,7 +827,7 @@ typedef struct {
   const struct {
     size_t max_records; /* Limit on dense steps and integration attempts. */
     size_t root_iterations; /* Maximum event bisections. */
-    real_t min_tolerance_eps; /* Minimum ODE rtol in DBL_EPSILON units. */
+    real_t min_tolerance_eps; /* Minimum ODE rtol in REAL_EPSILON units. */
     real_t error_correction; /* Correction applied to the estimated local error. */
     real_t initial_norm_floor; /* Floor for the initial-step state norm. */
     real_t initial_fallback; /* Fallback initial step when step estimation is singular. */
@@ -887,7 +890,7 @@ typedef struct {
     real_t max_sum_mnu; /* Maximum supported neutrino mass sum, eV. */
     real_t min_massive_neff; /* Minimum N_eff required for massive nu. */
     real_t max_helium_y; /* Maximum supported helium mass fraction. */
-    real_t lambda_flatness_eps_margin; /* DBL_EPSILON margin for flat Omega_L. */
+    real_t lambda_flatness_eps_margin; /* REAL_EPSILON margin for flat Omega_L. */
     real_t default_sigma_radius_mpc_h; /* Default sigma_R radius (8 Mpc/h). */
   } late_grid;
 

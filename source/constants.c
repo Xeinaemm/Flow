@@ -340,7 +340,6 @@ const accepted_constants_t accepted_constants = {
 	    .monatomic_adiabatic_temperature_index = REAL_RATIO(2, 3),
 	    .stefan_boltzmann_prefactor = REAL_C(0.65797362673929057458896606665841007568758),
 	    .thermal_density_prefactor = REAL_C(0.32898681336964528729448303332920503784379),
-	    .neutrino_entropy_integral_i3 = REAL_C(5.6821969769834755054590194068411314895674),
 	    .friedmann_eight_pi_g_factor = 8.,
 	    .lyman_alpha_energy_fraction = .75,
 	    .hydrogen_two_to_ground_factor = .25,
@@ -610,18 +609,34 @@ const accepted_constants_t accepted_constants = {
 	    .nr_higher_coeff = 59.0625,
 	    .nr_pressure_higher_coeff = 15.75,
 	},
-    .camb_second_order_fits =
-	{
-	    .loop_coefficients =
-		{
-		    {-158., 100., -42., 7., 2., 12., 252., REAL_C(2.2848072052001953),
-		     REAL_C(0.39182215164747913), REAL_C(0.08753473600635173)},
-		    {-82., 4., -6., 1., 2., 12., 84., REAL_C(0.38367345929145813),
-		     REAL_C(1.5390070921985815), REAL_C(0.5212765957446809)},
-		    {-202., 56., -30., 5., 4., 24., 252., REAL_C(1.160090684890747),
-		     REAL_C(0.6403440187646599), REAL_C(0.1724003127443315)},
-		},
-	},
+    /* SecondOrderPK.f90, low-r expansion. Evaluate each ratio directly
+     * instead of storing a single-precision approximation of its scale. */
+    .camb_second_order = {
+        [CAMB_LOOP_DENSITY] = {
+            .constant = -158., .quadratic = 100., .quartic = -42.,
+            .log_quadratic = 7., .log_constant = 2.,
+            .inverse_square = 12., .denominator = 252.,
+            .series_scale = REAL_RATIO(5038, 2205),
+            .series_slope = REAL_RATIO(987, 2519),
+            .series_curvature = REAL_RATIO(441, 5038),
+        },
+        [CAMB_LOOP_VELOCITY] = {
+            .constant = -82., .quadratic = 4., .quartic = -6.,
+            .log_quadratic = 1., .log_constant = 2.,
+            .inverse_square = 12., .denominator = 84.,
+            .series_scale = REAL_RATIO(94, 245),
+            .series_slope = REAL_RATIO(217, 141),
+            .series_curvature = REAL_RATIO(49, 94),
+        },
+        [CAMB_LOOP_CROSS] = {
+            .constant = -202., .quadratic = 56., .quartic = -30.,
+            .log_quadratic = 5., .log_constant = 4.,
+            .inverse_square = 24., .denominator = 252.,
+            .series_scale = REAL_RATIO(2558, 2205),
+            .series_slope = REAL_RATIO(819, 1279),
+            .series_curvature = REAL_RATIO(441, 2558),
+        },
+    },
 };
 
 const policy_constants_t policy_constants = {

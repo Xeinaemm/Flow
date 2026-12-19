@@ -379,6 +379,17 @@ static inline real_t equation_scalar_monopole(real_t k, real_t curvature,
   return -eta_k / (k * kf1) + 2. * weyl + photon_density / 4.;
 }
 
+/** Chain rule for uniformly spaced samples in log conformal time.
+ * Given d(opacity)/d(eta) and d²(opacity)/d(index)², return d²/d(eta)². */
+static inline real_t equation_log_time_curvature(real_t eta, real_t log_step,
+						 real_t derivative,
+						 real_t index_curvature)
+{
+  real_t interval = eta * log_step;
+  return (index_curvature - log_step * interval * derivative) /
+	 (interval * interval);
+}
+
 /** Derivatives of g = opacity exp(-tau), with tau' = -opacity. */
 static inline real_t equation_visibility_slope(real_t opacity, real_t slope)
 {

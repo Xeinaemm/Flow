@@ -67,3 +67,16 @@ const char *real_format(char text[REAL_TEXT_CAPACITY], real_t value)
 			    FLOW_REPORT_DIGITS, value);
   return n > 0 && n < REAL_TEXT_CAPACITY ? text : "null";
 }
+
+int real_round_for_output(real_t *value)
+{
+  if (!value)
+    return 1;
+  char *end;
+  const char *decimal = REAL_TEXT(*value);
+  real_t rounded = real_parse(decimal, &end);
+  if (end == decimal || *end || !real_isfinite(rounded))
+    return 1;
+  *value = rounded;
+  return 0;
+}

@@ -54,11 +54,38 @@ static int physical_constants(void)
       !near(c->boltzmann_gev_per_kelvin, kelvin_gev) ||
       !near(c->hbar_c_gev_m, hbar_c_gev_m) ||
       !near(c->megaparsec_km, megaparsec_km) ||
-      !near(c->cosmology.neutrino_entropy_integral_i3, i3) ||
+      !near(c->cosmology.neutrino_number_integral_i2,
+	    1.5 * c->camb_neutrino.zeta3) ||
       !near(c->camb_neutrino.fermi_dirac_integral, i3) ||
       !near(c->camb_21cm.line_temperature_k,
 	    c->late.planck_j_s * c->camb_21cm.line_frequency_hz /
 		c->late.boltzmann_j_k))
+    return 1;
+  /* In the combined P13 and P22 series the curvature term has the
+   * same coefficient in all channels. The cross slope is their mean. */
+  const camb_second_order_loop_coefficients_t *loop = c->camb_second_order;
+  real_t slope[CAMB_LOOP_CHANNELS];
+  for (int j = 0; j < CAMB_LOOP_CHANNELS; ++j) {
+    if (!near(loop[j].series_scale * loop[j].series_curvature, REAL_C(.2)))
+      return 1;
+    slope[j] = loop[j].series_scale * loop[j].series_slope;
+  }
+  if (!near(slope[CAMB_LOOP_DENSITY], REAL_C(94.) / 105.) ||
+      !near(slope[CAMB_LOOP_VELOCITY], REAL_C(62.) / 105.) ||
+      !near(slope[CAMB_LOOP_CROSS],
+	    (slope[CAMB_LOOP_DENSITY] + slope[CAMB_LOOP_VELOCITY]) / 2.))
+    return 1;
+  /* P13 for the cross spectrum averages the two auto kernels. Verify
+   * the singular and logarithmic terms before numerical cancellation. */
+  const camb_second_order_loop_coefficients_t *d = loop + CAMB_LOOP_DENSITY;
+  const camb_second_order_loop_coefficients_t *v = loop + CAMB_LOOP_VELOCITY;
+  const camb_second_order_loop_coefficients_t *x = loop + CAMB_LOOP_CROSS;
+  if (!near(2. * x->inverse_square / x->denominator,
+	    d->inverse_square / d->denominator +
+		v->inverse_square / v->denominator) ||
+      !near(2. * x->log_constant / x->denominator,
+	    d->log_constant / d->denominator +
+		v->log_constant / v->denominator))
     return 1;
   /* The 8-point Gauss-Legendre rule is exact through degree 15. */
   const int gauss_order = 2 * GAUSS_HALF_NODES;
@@ -94,6 +121,22 @@ static int decimal_io(void)
 	 real_read_row("1.0x 3", fields, 2) != -1 ||
 	 real_read_row("1 2 3", fields, 2) != -1 ||
 	 real_read_row("1 inf", fields, 2) != -1;
+}
+
+static int replay_precision(void)
+{
+  real_t up = REAL_C(1.234567890123456789012345678901279);
+  real_t down = -REAL_C(1.234567890123456789012345678901221e-40);
+  real_t invalid = INFINITY;
+  if (real_round_for_output(&up) ||
+      up != REAL_C(1.2345678901234567890123456789013) ||
+      real_round_for_output(&down) ||
+      down != -REAL_C(1.2345678901234567890123456789012e-40) ||
+      !real_round_for_output(&invalid) || !real_isinf(invalid) ||
+      !real_round_for_output(NULL))
+    return 1;
+  real_t repeated = up;
+  return real_round_for_output(&repeated) || repeated != up;
 }
 
 static int primordial_table(void)
@@ -150,7 +193,8 @@ static int spectrum(void)
 int main(int argc, char **argv)
 {
   static const test_case_t cases[] = {
-      TEST_CASE(arithmetic), TEST_CASE(physical_constants),
-      TEST_CASE(decimal_io), TEST_CASE(primordial_table), TEST_CASE(spectrum)};
+      TEST_CASE(arithmetic),	   TEST_CASE(physical_constants),
+      TEST_CASE(decimal_io),	   TEST_CASE(replay_precision),
+      TEST_CASE(primordial_table), TEST_CASE(spectrum)};
   return run_test_cases(argc, argv, cases, sizeof cases / sizeof *cases);
 }

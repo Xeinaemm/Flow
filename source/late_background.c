@@ -22,7 +22,7 @@ void late_neutrino_thermal(const late_model_t *m, real_t y, real_t *rho,
 			   real_t *p)
 {
   real_t energy = 0., pressure = 0.;
-  const real_t i3 = accepted_constants.cosmology.neutrino_entropy_integral_i3;
+  const real_t i3 = accepted_constants.camb_neutrino.fermi_dirac_integral;
   for (size_t i = 0; i < NEUTRINO_NODES; ++i) {
     real_t q = m->q[i], e = real_sqrt(q * q + y * y);
     energy += m->weight[i] * e;
@@ -87,7 +87,7 @@ static void neutrino_quadrature(late_model_t *m)
 static void initialize_masses(late_model_t *m, real_t one_species)
 {
   const real_t i2 = accepted_constants.cosmology.neutrino_number_integral_i2;
-  const real_t i3 = accepted_constants.cosmology.neutrino_entropy_integral_i3;
+  const real_t i3 = accepted_constants.camb_neutrino.fermi_dirac_integral;
   const real_t temperature = m->s.neutrino_temperature_ev;
   int resolved = 0;
   neutrino_quadrature(m);
