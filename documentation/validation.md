@@ -4,6 +4,46 @@ Run the [ordinary tests](building.md) first. The longer checks below compare the
 
 The numerical comparisons below were measured against CAMB 1.6.6 unless a newer revision is specified. They are historical benchmarks for specific configurations. A refresh from master changes the comparison target. The errors quantify differences between implementations.
 
+## Status of migration from 1.6.6 to 2.1.1
+
+The following tests FAILED:
+  6 - camb_ini_scalar_profile
+111 - camb_sampling_scalar_reference
+123 - camb_bispectrum_lensing_reference
+124 - camb_bispectrum_lensing_slices
+132 - camb_lensing_template_reference
+133 - camb_lensing_sampled_reference
+134 - camb_lensing_flat_reference
+135 - camb_lensing_flat_accurate_bb
+137 - camb_lensing_harmonic_reference
+139 - camb_lensing_gradient_reference
+219 - camb_quintessence_qfit
+220 - camb_quintessence_qfit2
+221 - camb_quintessence_q2
+222 - camb_quintessence_q3
+223 - camb_quintessence_q4
+224 - camb_quintessence_qhalf
+238 - camb_pr3_reference
+259 - cli_quintessence
+290 - cli_cmb_camb_grid
+291 - cli_tensor_grid
+292 - cli_tensor_heavy_grid
+293 - cli_tensor_curved_grid
+294 - cli_scalar_curved_grid
+295 - cli_scalar_flat_lensing
+296 - cli_scalar_bispectrum
+297 - cli_scalar_local_bispectrum
+298 - cli_vector_grid
+299 - cli_mixed_grid
+325 - cli_scalar_windows_direct
+326 - cli_scalar_windows_limber
+327 - cli_scalar_windows_tabulated
+328 - cli_scalar_windows_line
+329 - cli_scalar_windows_fractional
+330 - cli_scalar_windows_reionization
+331 - cli_scalar_windows_nonlinear
+332 - constants_consistency
+
 ## Reproduce a comparison
 
 Start in the repository root. The [model guide](models.md) lists the fiducial cosmology. The nonlinear profile is `tests/reference/camb.ini`. Its linear counterpart sets `do_nonlinear = 0`.

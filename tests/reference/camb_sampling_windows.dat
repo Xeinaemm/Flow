@@ -1,9 +1,9 @@
 model modes orders time source last
-camb_windows 1978 19 607 168 20
-camb_windows_limber 2805 40 739 223 120
-camb_windows_tabulated 1978 19 625 168 20
-camb_windows_21cm 1513 19 745 146 20
-camb_windows_21cm_fractional 1513 19 1190 146 20
-camb_windows_21cm_reionization 1513 19 685 146 20
-camb_windows_21cm_reionization_fractional 1513 19 685 146 20
-camb_windows_21cm_nonlinear 1513 19 685 146 20
+camb_windows 1623 19 606 168 20
+camb_windows_limber 1774 40 641 223 120
+camb_windows_tabulated 1623 19 625 168 20
+camb_windows_21cm 1309 19 745 146 20
+camb_windows_21cm_fractional 1309 19 1190 146 20
+camb_windows_21cm_reionization 1309 19 685 146 20
+camb_windows_21cm_reionization_fractional 1309 19 685 146 20
+camb_windows_21cm_nonlinear 1309 19 685 146 20

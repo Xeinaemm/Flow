@@ -9,7 +9,7 @@ Run commands from the repository root in PowerShell 7. Start with [validation](v
 | `obj/camb-master/`, `obj/exports/` | Current CAMB source, reference DLL and exports | Replaced on every reference refresh. Keep personal files elsewhere. |
 | `obj/results/` | Flow comparison reports and spectra | Keep the runs needed to reproduce a result. A refresh leaves them in place. |
 | `obj/planck_data/` | Extracted Planck PR3 data | Keep for likelihood work. The build script can extract it again from the verified archive in `.tools/`. |
-| `obj/build/`, `obj/native/` | CMake build trees | Rebuild after a clean checkout, toolchain change or move. CMake records absolute paths. |
+| `obj/build/` | CMake build trees | Rebuild after a clean checkout, toolchain change or move. CMake records absolute paths. |
 | `obj/scratch/` | Local probes' binaries, temporary source caches, logs and test builds | Disposable after jobs finish and any relevant results have been saved. |
 | `bin/`, `documentation/html/` | Installed executable and generated manual | Regenerate with the [build commands](building.md). |
 
